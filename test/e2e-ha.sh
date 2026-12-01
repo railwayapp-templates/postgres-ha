@@ -1621,15 +1621,15 @@ t_ha_track_commit_timestamp_seeded() {
 # stanza-create, AND /etc/pgbackrest/pgbackrest.conf's repo1-path is
 # rewritten with the per-cluster sub-prefix. Pins port commit 4b52dc9
 # (postgres-ssl PR #50 equivalent).
-# pgaudit is image-managed like pg_stat_statements: seeded into DCS's
-# shared_preload_libraries at bootstrap (yaml.rs) because it refuses to load
-# any other way (so CREATE EXTENSION — the dashboard's Install button — must
-# find it already there) and is inert until pgaudit.log is set. A fresh
-# cluster has it on every member; a cluster seeded before pgaudit (DCS says
-# pg_stat_statements alone) gets it reconciled into DCS by the next member
-# boot (reconcile.rs); that member then restarts itself in place to load it
-# (it started from the pre-patch value), while the members that did not
-# restart stay pending_restart until their next restart.
+# pgaudit is image-managed like pg_stat_statements: each member renders the
+# image libraries into its OWN patroni.yml (local parameters, which win over
+# DCS), on top of the DCS list read at boot (patroni/preload.rs). DCS is
+# seeded with pg_stat_statements alone and never gains pgaudit, so a member
+# on an older image is never told to load it (t_ha_mixed_image_preload).
+# pgaudit refuses to load any other way (so CREATE EXTENSION, the dashboard's
+# Install button, must find it already there) and is inert until pgaudit.log
+# is set. A fresh cluster has it on every member; an operator library put in
+# DCS is kept ahead of the image ones on the member's next boot.
 t_ha_pgaudit_preloaded_by_image() {
   local t=t_ha_pgaudit_preloaded_by_image
   local scope=t-pgaudit-${PG_VERSION}
@@ -1675,62 +1675,121 @@ t_ha_pgaudit_preloaded_by_image() {
   done
   [ "$found" = "1" ] || { ko "$t" "pgaudit extension did not replicate to $replica"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
 
-  # A cluster seeded before pgaudit: DCS names pg_stat_statements alone.
+  # DCS never names the image-only library: an older member reads this list.
+  local cfg
+  cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
+  echo "$cfg" | grep -q '"shared_preload_libraries":[[:space:]]*"pg_stat_statements"' \
+    || { ko "$t" "DCS preload list is not pg_stat_statements alone: $cfg"; teardown_scope "$scope"; return; }
+
+  # An operator library added in DCS is kept, ahead of the image ones, on the
+  # member's next boot; DCS itself is left as the operator wrote it.
   if ! docker exec "$leader" patronictl -c /etc/patroni/patroni.yml edit-config --force \
-       -p "shared_preload_libraries=pg_stat_statements" >/dev/null 2>&1; then
+       -p "shared_preload_libraries=pg_stat_statements,auto_explain" >/dev/null 2>&1; then
     ko "$t" "patronictl edit-config failed"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
   fi
-  local cfg
-  deadline=$(($(date +%s) + 30)); found=0
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
-    if echo "$cfg" | grep -q '"shared_preload_libraries":[[:space:]]*"pg_stat_statements"'; then found=1; break; fi
-    sleep 1
-  done
-  [ "$found" = "1" ] || { ko "$t" "DCS did not take the pre-pgaudit preload list: $cfg"; teardown_scope "$scope"; return; }
-
-  # The next member boot reconciles the image's list back into DCS.
   docker restart "$replica" >/dev/null
   deadline=$(($(date +%s) + 180)); found=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
-    if echo "$cfg" | grep -q '"shared_preload_libraries":[[:space:]]*"pg_stat_statements,pgaudit"'; then found=1; break; fi
+    libs=$(docker exec -u postgres "$replica" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
+    if [ "$libs" = "pg_stat_statements,auto_explain,pgaudit" ]; then found=1; break; fi
     sleep 3
   done
-  [ "$found" = "1" ] || { ko "$t" "member boot did not reconcile pgaudit into DCS: $cfg"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
-  logs_match "$replica" "DCS shared_preload_libraries lacks an image library" \
-    || { ko "$t" "the reconcile did not report the preload drift"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
+  [ "$found" = "1" ] || { ko "$t" "the rebooted member did not load DCS list + pgaudit (SHOW: '$libs')"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
+  cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
+  echo "$cfg" | grep -q '"shared_preload_libraries":[[:space:]]*"pg_stat_statements,auto_explain"' \
+    || { ko "$t" "the member boot rewrote DCS: $cfg"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream after the reboot"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
 
-  # The member that wrote the patch restarts its own postgres in place and
-  # comes back with the library loaded — no operator restart for it.
-  deadline=$(($(date +%s) + 180)); found=0
+  ok "$t"
+  note "leader=$leader; fresh cluster preloaded pgaudit on all members; audit line logged; catalog replicated to $replica; DCS kept pg_stat_statements alone; an operator DCS library was kept on $replica's next boot without DCS being rewritten"
+  teardown_scope "$scope"
+}
+
+# A cluster whose members run different images, the state a rolling redeploy,
+# the PITR enable flow (replicas first, switchover, former leader last) or a
+# member pinned to an older tag leaves for a while. The two older members run
+# a published image from before pgaudit shipped (no pgaudit.so); one member is
+# replaced by the image under test. Before preload.rs, that member's boot
+# wrote pgaudit into DCS for everyone, and the old leader's demotion at the
+# switchover restarted its postgres on the old image with pgaudit in the
+# list: "could not access file \"pgaudit\"", crash loop until redeployed.
+# E2E_PREPGAUDIT_IMAGE overrides the older image; by default PG 17 uses the
+# published postgres-patroni:17 build of 2026-09-20 (amd64), other majors skip.
+PREPGAUDIT_IMAGE_17="ghcr.io/railwayapp-templates/postgres-ha/postgres-patroni@sha256:851c0c2d2d1eb592606690bf03fdc90e4d34f6cf806f68dd6f2d30315ea8a9b7"
+t_ha_mixed_image_preload() {
+  local t=t_ha_mixed_image_preload
+  local old_image="${E2E_PREPGAUDIT_IMAGE:-}"
+  if [ -z "$old_image" ]; then
+    if [ "$PG_VERSION" = "17" ]; then old_image="$PREPGAUDIT_IMAGE_17"
+    else ok "$t"; note "skipped: no pre-pgaudit image known for PG ${PG_VERSION} (set E2E_PREPGAUDIT_IMAGE)"; return; fi
+  fi
+  docker image inspect "$old_image" >/dev/null 2>&1 || docker pull -q "$old_image" >/dev/null \
+    || { ko "$t" "could not pull $old_image"; return; }
+  if docker run --rm --entrypoint sh "$old_image" -c "ls /usr/lib/postgresql/${PG_VERSION}/lib/pgaudit.so" >/dev/null 2>&1; then
+    ko "$t" "$old_image ships pgaudit.so; it cannot stand in for a pre-pgaudit member"; return
+  fi
+
+  local scope=t-mixpre-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  local n1 n2 n3
+  read -r n1 n2 n3 < <(IMAGE="$old_image" setup_patroni_cluster "$scope" "$etcd_hosts")
+
+  local leader
+  leader=$(wait_for_leader "$scope" 300) || { ko "$t" "no leader on the old image"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 300 || { ko "$t" "old-image replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  # One replica moves to the image under test, on its own volume.
+  local new_member
+  for n in "$n1" "$n2" "$n3"; do [ "$n" != "$leader" ] && { new_member="$n"; break; }; done
+  run_patroni_node_with_image "$scope" "$etcd_hosts" "$new_member" "$IMAGE"
+  wait_for_replication "$scope" 2 300 || { ko "$t" "the new-image member did not rejoin"; fail_dump "$t" "$new_member" "$leader"; teardown_scope "$scope"; return; }
+  wait_for_pg_accepting "$new_member" 120 || { ko "$t" "$new_member not accepting"; fail_dump "$t" "$new_member"; teardown_scope "$scope"; return; }
+
+  local libs deadline found
+  # Give a DCS write (the old behaviour) time to land before judging it.
+  sleep 20
+  local cfg
+  cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
+  if echo "$cfg" | grep -q 'pgaudit'; then
+    ko "$t" "the new-image member put pgaudit into DCS, which the old members load: $cfg"; fail_dump "$t" "$new_member"
+    # Keep going: the demotion below shows what that costs.
+  fi
+
+  # The PITR enable step that broke it: switch over to the new member, which
+  # demotes the old leader and restarts its postgres in place on the old image.
+  local old_leader="$leader"
+  if ! docker exec "$new_member" patronictl -c /etc/patroni/patroni.yml switchover "$scope" \
+       --leader "$old_leader" --candidate "$new_member" --force >/dev/null 2>&1; then
+    ko "$t" "switchover to $new_member failed"; fail_dump "$t" "$new_member" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  leader=$(wait_for_new_leader "$old_leader" 180 "$n1" "$n2" "$n3") || { ko "$t" "no leader after the switchover"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  if ! wait_for_replication "$scope" 2 240; then
+    ko "$t" "the demoted old-image member did not come back as a streaming replica"
+    logs_match "$old_leader" 'could not access file "pgaudit"' && note "$old_leader: could not access file \"pgaudit\" (crash loop)"
+    fail_dump "$t" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  if logs_match "$old_leader" 'could not access file "pgaudit"'; then
+    ko "$t" "the old-image member tried to load pgaudit"; fail_dump "$t" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  # And an in-place restart of the other old member, the crash/OOM case.
+  local other_old
+  for n in "$n1" "$n2" "$n3"; do [ "$n" != "$new_member" ] && [ "$n" != "$old_leader" ] && other_old="$n"; done
+  docker exec "$leader" patronictl -c /etc/patroni/patroni.yml restart "$scope" "$other_old" --force >/dev/null 2>&1 \
+    || { ko "$t" "patronictl restart of $other_old failed"; fail_dump "$t" "$other_old"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "$other_old did not stream after an in-place restart"; fail_dump "$t" "$other_old"; teardown_scope "$scope"; return; }
+  # The member on the image under test loads pgaudit (and so does the leader).
+  deadline=$(($(date +%s) + 120)); found=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    libs=$(docker exec -u postgres "$replica" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
+    libs=$(docker exec -u postgres "$leader" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
     if [ "$libs" = "pg_stat_statements,pgaudit" ]; then found=1; break; fi
     sleep 3
   done
-  [ "$found" = "1" ] || { ko "$t" "the patch-writing member did not restart itself with pgaudit loaded (SHOW: '$libs')"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
-  logs_match "$replica" "restarted this member in place to load the image preload libraries" \
-    || { ko "$t" "the self restart was not reported"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
-  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream after the self restart"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
-
-  # Postmaster-scoped: the other members load it on their next restart. (Here
-  # they never unloaded it — SHOW reports the running postmaster, and only the
-  # restarted replica ever started from the pre-pgaudit value — so this is the
-  # operator's restart being harmless, not the loading itself.)
-  if ! docker exec "$leader" patronictl -c /etc/patroni/patroni.yml restart "$scope" --force >/dev/null 2>&1; then
-    ko "$t" "patronictl restart failed"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
-  fi
-  leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader after the restart"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
-  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream after the restart"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
-  for member in "$n1" "$n2" "$n3"; do
-    wait_for_pg_accepting "$member" 120 || { ko "$t" "$member not accepting after the restart"; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
-    libs=$(docker exec -u postgres "$member" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
-    assert_eq "$libs" "pg_stat_statements,pgaudit" "reconciled preload list loaded on $member" || { ko "$t" ""; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
-  done
+  [ "$found" = "1" ] || { ko "$t" "the new-image leader does not load pgaudit (SHOW: '$libs')"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  psql_leader "$leader" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pgaudit" >/dev/null 2>&1 \
+    || { ko "$t" "CREATE EXTENSION pgaudit failed on the new-image leader"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
 
   ok "$t"
-  note "leader=$leader; fresh cluster preloaded pgaudit on all members; audit line logged; catalog replicated to $replica; pre-pgaudit DCS reconciled by $replica's boot, which restarted itself; the rest loaded it on the restart"
+  note "old image $old_image on $old_leader and $other_old, image under test on $new_member; DCS kept pgaudit out; switchover demoted $old_leader and restarted $other_old without a pgaudit load; CREATE EXTENSION pgaudit on the new leader"
   teardown_scope "$scope"
 }
 
@@ -8019,6 +8078,7 @@ ALL_TESTS=(
   t_ha_replica_watcher_no_op
   t_ha_track_commit_timestamp_seeded
   t_ha_pgaudit_preloaded_by_image
+  t_ha_mixed_image_preload
   t_ha_per_cluster_path_marker
   t_ha_recovery_source_conf_isolation
   # PR #78: replica re-seed from the S3 archive instead of the live leader

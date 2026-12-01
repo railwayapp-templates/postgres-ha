@@ -15,6 +15,7 @@ pub mod etcd_preflight;
 mod exit_history;
 mod health;
 mod monitoring;
+pub mod preload;
 mod reconcile;
 pub mod rest;
 pub mod rest_preflight;

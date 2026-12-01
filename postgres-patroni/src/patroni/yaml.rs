@@ -125,6 +125,15 @@ pub fn generate_patroni_config(config: &Config, wal_level: &str) -> String {
         String::new()
     };
 
+    // The image libraries are this member's own setting, never DCS's: a
+    // member still on an older image (rolling redeploy, PITR enable, a pinned
+    // tag) must not be told to load a library its image lacks. DCS is seeded
+    // with pg_stat_statements alone, which every image ships. See preload.rs.
+    let member_preload_param = match &config.member_preload_libraries {
+        Some(libs) => format!("    shared_preload_libraries: \"{}\"\n", yaml_quote(libs)),
+        None => String::new(),
+    };
+
     // Throttle replica creation so a re-seed can never monopolize the
     // leader's volume: pg_basebackup is a single sequential stream read
     // directly off the live leader, and unthrottled it runs at the volume's
@@ -197,7 +206,7 @@ bootstrap:
         max_replication_slots: 10
         max_connections: 500
         password_encryption: scram-sha-256
-        shared_preload_libraries: pg_stat_statements,pgaudit
+        shared_preload_libraries: pg_stat_statements
 {pgbackrest_archive_params}
   initdb:
     - encoding: UTF8
@@ -250,7 +259,7 @@ postgresql:
     ssl_key_file: "{certs_dir}/server.key"
     ssl_ca_file: "{certs_dir}/root.crt"
     max_slot_wal_keep_size: {max_slot_wal_keep_size}
-{pgbackrest_local_params}"#,
+{pgbackrest_local_params}{member_preload_param}"#,
         scope = config.scope,
         name = config.name,
         connect_address = config.connect_address,
@@ -279,6 +288,7 @@ postgresql:
         max_slot_wal_keep_size = config.max_slot_wal_keep_size,
         pgbackrest_archive_params = pgbackrest_archive_params,
         pgbackrest_local_params = pgbackrest_local_params,
+        member_preload_param = member_preload_param,
         restapi_auth_block = restapi_auth_block,
         ctl_block = ctl_block,
         etcd_auth_block = etcd_auth_block,
@@ -409,6 +419,7 @@ mod tests {
             wait_for_leader: false,
             synchronous_mode: false,
             failsafe_mode: true,
+            member_preload_libraries: None,
             wal_archive_bucket: wal_archive_bucket.map(String::from),
             wal_recover_from_bucket: None,
             pitr_target_time: None,
@@ -427,6 +438,36 @@ mod tests {
             archive_timeout_secs,
             ..test_config(wal_archive_bucket)
         }
+    }
+
+    #[test]
+    fn the_image_preload_list_is_a_local_parameter_and_dcs_is_seeded_with_what_every_image_ships() {
+        let parse = |cfg: &Config| -> serde_yaml::Value {
+            serde_yaml::from_str(&generate_patroni_config(cfg, "replica"))
+                .expect("rendered patroni.yml must stay parseable")
+        };
+        let parsed = parse(&Config {
+            member_preload_libraries: Some("auto_explain,pg_stat_statements,pgaudit".into()),
+            ..test_config(Some("bucket"))
+        });
+        assert_eq!(
+            parsed["postgresql"]["parameters"]["shared_preload_libraries"].as_str(),
+            Some("auto_explain,pg_stat_statements,pgaudit")
+        );
+        // An older image reading this DCS value must find every library in it.
+        assert_eq!(
+            parsed["bootstrap"]["dcs"]["postgresql"]["parameters"]["shared_preload_libraries"]
+                .as_str(),
+            Some("pg_stat_statements")
+        );
+        assert_eq!(
+            parsed["postgresql"]["parameters"]["archive_mode"].as_str(),
+            Some("on"),
+            "the archive local params still render next to it"
+        );
+
+        let unresolved = parse(&test_config(None));
+        assert!(unresolved["postgresql"]["parameters"]["shared_preload_libraries"].is_null());
     }
 
     #[test]
