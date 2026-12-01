@@ -485,16 +485,15 @@ away on the primary (`vector`, `pgaudit`), from psql or the dashboard's
 Extensions card.
 
 pgaudit refuses to load any way but `shared_preload_libraries`, so the image
-preloads it next to `pg_stat_statements`: the Patroni bootstrap seeds
-`shared_preload_libraries: pg_stat_statements,pgaudit` into DCS, and every
-node boot reconciles the two into DCS on clusters bootstrapped before (the
-same path that keeps the archive params and `failsafe_mode` current). The
-GUC is postmaster-scoped: the member whose boot wrote the DCS patch restarts
-its own Postgres in place to load it (a replica keeps streaming, a leader
-keeps its lock), and the members that were not restarted stay
-`pending_restart` until their next restart — a redeploy's rolling restart
-included. Preloaded with `pgaudit.log` unset it logs nothing and costs
-nothing; turning auditing on is
+preloads it next to `pg_stat_statements`. It does so per member: at boot each
+member reads the DCS list and writes that list plus the image libraries into
+its own `patroni.yml` (`postgresql.parameters`, which Patroni gives precedence
+over DCS). DCS itself is seeded with `pg_stat_statements` alone and is never
+given pgaudit, because a member still running an older image (mid rolling
+redeploy, during the PITR enable flow, or pinned to an older tag) reads the
+DCS list and would refuse to start on a library its image lacks. Preloaded
+with `pgaudit.log` unset it logs nothing and costs nothing; turning auditing
+on is
 
 ```bash
 psql -c "CREATE EXTENSION pgaudit"            # on the primary; the catalog replicates
@@ -502,9 +501,10 @@ patronictl -c /etc/patroni/patroni.yml edit-config --force -p "pgaudit.log=ddl, 
 ```
 
 `pgaudit.log` is reload-scoped, so Patroni applies it without a restart.
-Audit lines land in each member's server log. If you edit
-`shared_preload_libraries` yourself, keep both image libraries in the list;
-a member started without them is repaired on its next boot.
+Audit lines land in each member's server log. To add a library of your own,
+put it in the DCS list (`patronictl edit-config -p
+"shared_preload_libraries=pg_stat_statements,<yours>"`); each member loads it,
+with the image libraries appended, on its next boot (a redeploy).
 
 ### Scaling HAProxy
 

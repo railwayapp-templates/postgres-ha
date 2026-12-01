@@ -61,9 +61,8 @@ pub async fn sudo_command(args: &[&str]) -> Result<()> {
 /// shared_preload_libraries, so `CREATE EXTENSION pgaudit` — the dashboard's
 /// Install button — only works when it is already here) while costing nothing
 /// until `pgaudit.log` is set. Standalone mode writes them into the config
-/// files below; Patroni mode seeds the same list into DCS at bootstrap
-/// (patroni/yaml.rs) and reconciles it into DCS on every node boot
-/// (patroni/reconcile.rs) for clusters bootstrapped before.
+/// files below; Patroni mode renders it into each member's own patroni.yml
+/// on top of the DCS list (patroni/preload.rs), never into DCS itself.
 pub const IMAGE_PRELOAD_LIBRARIES: [&str; 2] = ["pg_stat_statements", "pgaudit"];
 
 fn is_preload_assignment(line: &str) -> bool {
