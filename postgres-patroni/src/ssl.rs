@@ -99,9 +99,146 @@ pub fn cert_expires_within(cert_path: &str, seconds: u64) -> Result<bool> {
     Ok(total_seconds < seconds as i64)
 }
 
+/// The key exchange groups a PostgreSQL 18+ member offers when `SSL_GROUPS`
+/// does not say otherwise: the hybrid post-quantum group first, then the two
+/// classical groups PostgreSQL offers by default. The `/` makes OpenSSL ask a
+/// client for the hybrid group whenever the client supports it, also when
+/// the client's first key share is a classical one.
+pub const DEFAULT_SSL_GROUPS: &str = "X25519MLKEM768/X25519:prime256v1";
+
+/// The `ssl_groups` value for this member, or `None` to leave the parameter
+/// alone.
+///
+/// Traffic recorded today can be decrypted later by whoever breaks its key
+/// exchange, and a quantum computer breaks every classical one, so a member
+/// that can offer the hybrid group does. Three things decide:
+/// - the major: `ssl_groups` exists from PostgreSQL 18. Older majors have
+///   `ssl_ecdh_curve`, which takes one elliptic curve and nothing else;
+/// - `SSL_GROUPS`, which replaces the list (`X25519:prime256v1` is the
+///   previous behaviour);
+/// - `accepts`: Postgres refuses to START on a list its OpenSSL rejects, so a
+///   list is only used after OpenSSL accepted it. A rejected `SSL_GROUPS`
+///   falls back to the default (a bad value must never stop the database);
+///   a rejected default means this OpenSSL lacks the hybrid group.
+pub fn choose_ssl_groups(
+    image_major: Option<&str>,
+    requested: Option<&str>,
+    accepts: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let major: u32 = image_major?.trim().parse().ok()?;
+    if major < 18 {
+        return None;
+    }
+    if let Some(requested) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if accepts(requested) {
+            return Some(requested.to_string());
+        }
+        tracing::warn!(
+            ssl_groups = %requested,
+            "ignoring SSL_GROUPS: this OpenSSL does not accept it as a group list; using the default"
+        );
+    }
+    accepts(DEFAULT_SSL_GROUPS).then(|| DEFAULT_SSL_GROUPS.to_string())
+}
+
+/// Whether the image's OpenSSL accepts `list` as a TLS group list.
+///
+/// `openssl s_client` hands `-groups` to the same parser Postgres hands
+/// `ssl_groups` to, and reports a bad list before it dials anything (the
+/// socket path does not exist). The character check keeps the value safe to
+/// write into patroni.yml and postgresql.conf.
+pub fn openssl_accepts_groups(list: &str) -> bool {
+    let well_formed = !list.is_empty()
+        && list
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_:/?*.-".contains(c));
+    if !well_formed {
+        return false;
+    }
+    let output = std::process::Command::new("openssl")
+        .args(["s_client", "-groups", list, "-unix", "/nonexistent"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(out) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            !text.is_empty() && !text.contains("SSL_CONF_cmd") && !text.contains("nknown option")
+        }
+        Err(_) => false,
+    }
+}
+
+/// `ssl_groups` for this member, from the image's major and `SSL_GROUPS`.
+pub fn ssl_groups_from_env() -> Option<String> {
+    let major = crate::major_upgrade::image_major();
+    let requested = std::env::var("SSL_GROUPS").ok();
+    choose_ssl_groups(
+        major.as_deref(),
+        requested.as_deref(),
+        openssl_accepts_groups,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_key_exchange_is_offered_first_from_postgres_18() {
+        let all = |_: &str| true;
+        assert_eq!(
+            choose_ssl_groups(Some("18"), None, all).as_deref(),
+            Some(DEFAULT_SSL_GROUPS)
+        );
+        assert_eq!(
+            choose_ssl_groups(Some("19"), Some("  "), all).as_deref(),
+            Some(DEFAULT_SSL_GROUPS)
+        );
+        assert!(DEFAULT_SSL_GROUPS.starts_with("X25519MLKEM768/"));
+    }
+
+    #[test]
+    fn older_majors_have_no_group_list_to_set() {
+        // ssl_ecdh_curve takes one elliptic curve; SSL_GROUPS must not reach it.
+        let all = |_: &str| true;
+        assert_eq!(choose_ssl_groups(Some("17"), None, all), None);
+        assert_eq!(choose_ssl_groups(Some("17"), Some("X25519"), all), None);
+        assert_eq!(choose_ssl_groups(None, None, all), None);
+        assert_eq!(choose_ssl_groups(Some("eighteen"), None, all), None);
+    }
+
+    #[test]
+    fn ssl_groups_variable_replaces_the_list_when_openssl_accepts_it() {
+        let all = |_: &str| true;
+        assert_eq!(
+            choose_ssl_groups(Some("18"), Some(" X25519:prime256v1 "), all).as_deref(),
+            Some("X25519:prime256v1")
+        );
+    }
+
+    #[test]
+    fn a_list_openssl_rejects_never_reaches_postgres() {
+        // Postgres refuses to start on such a list.
+        let only_default = |l: &str| l == DEFAULT_SSL_GROUPS;
+        assert_eq!(
+            choose_ssl_groups(Some("18"), Some("NOPE768:X25519"), only_default).as_deref(),
+            Some(DEFAULT_SSL_GROUPS)
+        );
+        let none = |_: &str| false;
+        assert_eq!(choose_ssl_groups(Some("18"), None, none), None);
+        assert_eq!(choose_ssl_groups(Some("18"), Some("X25519"), none), None);
+    }
+
+    #[test]
+    fn group_lists_with_unsafe_characters_are_rejected_before_openssl_runs() {
+        assert!(!openssl_accepts_groups(""));
+        assert!(!openssl_accepts_groups("X25519'; DROP"));
+        assert!(!openssl_accepts_groups("X25519\"\n  evil: 1"));
+    }
     use openssl::asn1::Asn1Time;
     use openssl::bn::BigNum;
     use openssl::hash::MessageDigest;

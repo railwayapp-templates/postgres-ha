@@ -842,6 +842,27 @@ A member's `root.crt` is public. Read it from a shell in the member
 `SELECT pg_read_file('/var/lib/postgresql/data/certs/root.crt')` while
 connected to that member. Every boot logs its sha256 fingerprint.
 
+### Post-quantum key exchange
+
+Traffic recorded today can be decrypted later by whoever breaks its key
+exchange, and a quantum computer breaks every classical one. On PostgreSQL 18
+and newer every member offers the hybrid group `X25519MLKEM768` first
+(`ssl_groups = 'X25519MLKEM768/X25519:prime256v1'`, a local Patroni parameter
+of each member):
+
+- A client that supports the hybrid group gets it (libpq and other clients
+  built on OpenSSL 3.5 or newer, for instance), also when its first key share
+  is a classical one. HAProxy and the TCP proxy forward bytes, so this holds
+  through them.
+- Every other client keeps `X25519` or `prime256v1`, on TLS 1.3 and TLS 1.2,
+  as before.
+- An existing cluster gets it member by member as each one redeploys.
+
+`SSL_GROUPS` on a member replaces its list; `SSL_GROUPS=X25519:prime256v1` is
+the previous behaviour. A value the image's OpenSSL does not accept is ignored
+with a warning. PostgreSQL 17 and older cannot do this (`ssl_ecdh_curve` takes
+one elliptic curve) and keep `prime256v1`. The certificates stay RSA.
+
 ### Control-plane authentication
 
 Two APIs on the private network can change or destroy the cluster: Patroni's REST API (`PATCH /config`, `POST /switchover`, `/restart`, `/reinitialize`) and etcd's key-value API. Both are authenticated:

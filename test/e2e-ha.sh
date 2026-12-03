@@ -8186,8 +8186,100 @@ t_ha_ssl_member_certificate_names_and_keeps_ca() {
   docker volume rm "$vol" >/dev/null 2>&1 || true
 }
 
+# ha_ssl_group <container> [s_client args...]: the key exchange a client gets
+# from the member, dialed from inside its own container (its openssl is the
+# one that knows the hybrid group). Prints the group, or "refused". A refused
+# TCP connection is retried (Patroni restarts Postgres once after a boot); a
+# TLS verdict never is.
+ha_ssl_group() {
+  local n="$1" out attempt; shift
+  for attempt in $(seq 1 30); do
+    out=$(docker exec "$n" bash -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 "$@" </dev/null 2>&1' _ "$@" || true)
+    case "$out" in
+      *"onnection refused"*|*"connect:errno"*) sleep 2 ;;
+      *) break ;;
+    esac
+  done
+  if grep -F "Negotiated TLS1.3 group: " <<<"$out" >/dev/null; then
+    out=$(sed -n 's/^Negotiated TLS1.3 group: //p' <<<"$out" | head -1)
+    if [ "$out" = "<NULL>" ]; then echo refused; else echo "$out"; fi
+  elif grep -E "(Peer|Server) Temp Key: " <<<"$out" >/dev/null; then
+    sed -n -E 's/^(Peer|Server) Temp Key: (ECDH, )?([A-Za-z0-9]+),.*/\3/p' <<<"$out" | head -1
+  else
+    echo refused
+  fi
+}
+
+# A PostgreSQL 18+ member offers the hybrid post-quantum key exchange first
+# and keeps the classical groups for every client that lacks it; older
+# majors, which cannot take a group list, are left exactly as they were.
+t_ha_ssl_hybrid_key_exchange() {
+  local t="${FUNCNAME[0]}"
+  local scope=t-hapq-${PG_VERSION}
+  local n="${scope}-pg-1" vol="${scope}-pg-1-vol"
+  local hybrid=X25519MLKEM768 default="X25519MLKEM768/X25519:prime256v1" out
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  new_volume "$vol"
+
+  # boot [docker run args...]: (re)start the member and wait until it leads
+  # and Postgres answers.
+  boot() {
+    run_patroni_node "$scope" "$etcd_hosts" "$n" "$@"
+    wait_for_node_leader "$n" 240 && wait_for_pg_accepting "$n" 120
+  }
+  give_up() { ko "$t" "$1"; fail_dump "$t" "$n"; teardown_scope "$scope"; }
+
+  boot || { give_up "member did not become leader"; return; }
+
+  if [ "$PG_VERSION" -lt 18 ]; then
+    # ssl_ecdh_curve takes one elliptic curve: nothing to configure, and a
+    # stray SSL_GROUPS must not reach a server that does not know the name.
+    boot -e "SSL_GROUPS=$default" || { give_up "member did not come back with SSL_GROUPS set"; return; }
+    out=$(docker exec "$n" sh -c 'grep -rl ssl_groups /etc/patroni/ 2>/dev/null | wc -l' | tr -d ' ')
+    assert_eq "$out" "0" "PostgreSQL $PG_VERSION has no ssl_groups; patroni.yml must not carry one" || { give_up ""; return; }
+    out=$(ha_ssl_group "$n")
+    assert_eq "$out" "prime256v1" "PostgreSQL $PG_VERSION keeps its classical key exchange" || { give_up ""; return; }
+    ok "$t"; teardown_scope "$scope"; docker volume rm "$vol" >/dev/null 2>&1 || true
+    return
+  fi
+
+  # A new member: the hybrid group for a client that knows it, including one
+  # whose first key share is classical; the old groups for the rest.
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a member must offer the hybrid group first" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups "$hybrid")
+  assert_eq "$out" "$hybrid" "a client offering only the hybrid group must connect" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups "*X25519:$hybrid")
+  assert_eq "$out" "$hybrid" "a client that supports the hybrid group must get it even when its key share is X25519" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups X25519)
+  assert_eq "$out" "X25519" "a client without the hybrid group must keep X25519" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups prime256v1)
+  assert_eq "$out" "prime256v1" "a client with only P-256 must still connect" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -tls1_2)
+  assert_eq "$out" "X25519" "a TLS 1.2 client must still connect" || { give_up ""; return; }
+
+  # SSL_GROUPS replaces the list, here back to the classical groups.
+  boot -e "SSL_GROUPS=X25519:prime256v1" || { give_up "member did not come back with SSL_GROUPS"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "X25519:prime256v1" "SSL_GROUPS must replace the list" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups "$hybrid")
+  assert_eq "$out" "refused" "with the hybrid group removed, a hybrid-only client must be refused" || { give_up ""; return; }
+
+  # Postgres refuses to start on a list its OpenSSL rejects, so a bad value
+  # is dropped with a warning and the default takes its place.
+  boot -e "SSL_GROUPS=NOPE768:X25519" || { give_up "a bad SSL_GROUPS stopped the member"; return; }
+  logs_match "$n" "ignoring SSL_GROUPS" || { give_up "no warning for the bad SSL_GROUPS"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a bad SSL_GROUPS must fall back to the default" || { give_up ""; return; }
+
+  ok "$t"
+  teardown_scope "$scope"
+  docker volume rm "$vol" >/dev/null 2>&1 || true
+}
+
 ALL_TESTS=(
   t_ha_ssl_member_certificate_names_and_keeps_ca
+  t_ha_ssl_hybrid_key_exchange
   t_ha_half_stanza_preserves_path_across_failover
   t_standalone_half_stanza_takes_new_full
   t_standalone_invalid_repo_marker_is_rederived

@@ -471,6 +471,7 @@ mod tests {
             synchronous_mode: false,
             failsafe_mode: true,
             member_preload_libraries: None,
+            ssl_groups: None,
             wal_archive_bucket: None,
             wal_recover_from_bucket: None,
             pitr_target_time: None,
