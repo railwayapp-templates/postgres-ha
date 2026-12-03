@@ -134,6 +134,13 @@ pub fn generate_patroni_config(config: &Config, wal_level: &str) -> String {
         None => String::new(),
     };
 
+    // The key exchange groups are this member's own setting for the same
+    // reason: what its OpenSSL can offer is a property of its image.
+    let ssl_groups_param = match &config.ssl_groups {
+        Some(groups) => format!("    ssl_groups: \"{}\"\n", yaml_quote(groups)),
+        None => String::new(),
+    };
+
     // Throttle replica creation so a re-seed can never monopolize the
     // leader's volume: pg_basebackup is a single sequential stream read
     // directly off the live leader, and unthrottled it runs at the volume's
@@ -258,7 +265,7 @@ postgresql:
     ssl_cert_file: "{certs_dir}/server.crt"
     ssl_key_file: "{certs_dir}/server.key"
     ssl_ca_file: "{certs_dir}/root.crt"
-    max_slot_wal_keep_size: {max_slot_wal_keep_size}
+{ssl_groups_param}    max_slot_wal_keep_size: {max_slot_wal_keep_size}
 {pgbackrest_local_params}{member_preload_param}"#,
         scope = config.scope,
         name = config.name,
@@ -289,6 +296,7 @@ postgresql:
         pgbackrest_archive_params = pgbackrest_archive_params,
         pgbackrest_local_params = pgbackrest_local_params,
         member_preload_param = member_preload_param,
+        ssl_groups_param = ssl_groups_param,
         restapi_auth_block = restapi_auth_block,
         ctl_block = ctl_block,
         etcd_auth_block = etcd_auth_block,
@@ -420,6 +428,7 @@ mod tests {
             synchronous_mode: false,
             failsafe_mode: true,
             member_preload_libraries: None,
+            ssl_groups: None,
             wal_archive_bucket: wal_archive_bucket.map(String::from),
             wal_recover_from_bucket: None,
             pitr_target_time: None,
@@ -468,6 +477,29 @@ mod tests {
 
         let unresolved = parse(&test_config(None));
         assert!(unresolved["postgresql"]["parameters"]["shared_preload_libraries"].is_null());
+    }
+
+    #[test]
+    fn ssl_groups_is_a_local_parameter_only_when_the_member_has_a_list() {
+        let mut config = test_config(None);
+        let without = generate_patroni_config(&config, "replica");
+        assert!(!without.contains("ssl_groups"), "{without}");
+
+        config.ssl_groups = Some(crate::DEFAULT_SSL_GROUPS.into());
+        let with = generate_patroni_config(&config, "replica");
+        let local = with.split("\npostgresql:\n").nth(1).expect("local section");
+        assert!(
+            local.contains("    ssl_groups: \"X25519MLKEM768/X25519:prime256v1\"\n"),
+            "{local}"
+        );
+        // Never through DCS: a member on an older image must not be handed it.
+        let dcs = with.split("\npostgresql:\n").next().unwrap();
+        assert!(!dcs.contains("ssl_groups"), "{dcs}");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&with).expect("valid yaml");
+        assert_eq!(
+            parsed["postgresql"]["parameters"]["ssl_groups"].as_str(),
+            Some("X25519MLKEM768/X25519:prime256v1")
+        );
     }
 
     #[test]

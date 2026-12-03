@@ -154,6 +154,10 @@ pub struct Config {
     /// parameters, which win over DCS): the DCS list read at boot plus the
     /// image libraries. `None` renders nothing. See `preload.rs`.
     pub member_preload_libraries: Option<String>,
+    /// This member's `ssl_groups` (patroni.yml local parameters): the hybrid
+    /// post-quantum key exchange first on PostgreSQL 18+, or `SSL_GROUPS`.
+    /// `None` renders nothing. See `ssl::choose_ssl_groups`.
+    pub ssl_groups: Option<String>,
     /// This cluster's own archive bucket. Tool-agnostic name read from
     /// `WAL_ARCHIVE_BUCKET`; patroni-runner translates it (and the matching
     /// `WAL_ARCHIVE_KEY` / `_SECRET` / `_REGION` / `_ENDPOINT` / `_PATH`)
@@ -734,6 +738,8 @@ impl Config {
             failsafe_mode: bool::env_parse("PATRONI_FAILSAFE_MODE", true),
             // Resolved by the runner from DCS right before patroni.yml is written.
             member_preload_libraries: None,
+            // Resolved by the runner, which asks the image's OpenSSL.
+            ssl_groups: None,
             wal_archive_bucket,
             wal_recover_from_bucket: env::var("WAL_RECOVER_FROM_BUCKET")
                 .ok()

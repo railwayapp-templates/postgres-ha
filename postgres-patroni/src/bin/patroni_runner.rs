@@ -1911,6 +1911,13 @@ async fn async_main() -> Result<()> {
     // locally so DCS never names a library an older member's image lacks.
     config.member_preload_libraries = preload::resolve_member_preload(&config).await;
 
+    // The key exchange groups this member offers: the hybrid post-quantum
+    // group first on PostgreSQL 18+, when the image's OpenSSL has it.
+    config.ssl_groups = postgres_patroni::ssl_groups_from_env();
+    if let Some(groups) = &config.ssl_groups {
+        info!(ssl_groups = %groups, "TLS key exchange groups for this member");
+    }
+
     // Generate and write Patroni config
     let patroni_config = generate_patroni_config(&config, wal_level);
     fs::create_dir_all("/etc/patroni").context("Failed to create /etc/patroni directory")?;
@@ -2402,6 +2409,7 @@ mod tests {
             synchronous_mode: false,
             failsafe_mode: true,
             member_preload_libraries: None,
+            ssl_groups: None,
             wal_archive_bucket: None,
             wal_recover_from_bucket: None,
             pitr_target_time: None,
