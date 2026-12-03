@@ -27,9 +27,17 @@ use tracing::{error, info, warn};
 
 const INIT_SSL_SCRIPT: &str = "/docker-entrypoint-initdb.d/init-ssl.sh";
 
-async fn run_init_ssl() -> Result<()> {
-    let status = tokio::process::Command::new("bash")
-        .arg(INIT_SSL_SCRIPT)
+/// Run init-ssl.sh. It is idempotent: it keeps certificates that are right
+/// for this boot and re-issues what is not, signing with the CA already on
+/// the volume whenever that CA is usable. `certs_only` keeps it away from
+/// postgresql.conf (it never touches the file in Patroni mode).
+async fn run_init_ssl(certs_only: bool) -> Result<()> {
+    let mut cmd = tokio::process::Command::new("bash");
+    cmd.arg(INIT_SSL_SCRIPT).env("SSL_DIR", ssl_dir());
+    if certs_only {
+        cmd.env("INIT_SSL_CERTS_ONLY", "1");
+    }
+    let status = cmd
         .status()
         .await
         .context("Failed to run init-ssl script")?;
@@ -41,53 +49,50 @@ async fn run_init_ssl() -> Result<()> {
     }
 }
 
+/// Why the certificate on disk would be issued again, as far as this binary
+/// can tell without init-ssl.sh: the label for the renewal telemetry event.
+/// init-ssl.sh also re-issues when the certificate does not name the
+/// hostnames this member is reached by, which is the remaining case.
+fn ssl_renewal_reason(server_crt: &str) -> &'static str {
+    if !Path::new(server_crt).exists() {
+        return "missing";
+    }
+    match is_valid_x509v3_cert(server_crt) {
+        Ok(true) => {}
+        Ok(false) => return "invalid",
+        Err(e) => {
+            warn!(error = %e, path = %server_crt, "Failed to validate certificate");
+            return "invalid";
+        }
+    }
+    match cert_expires_within(server_crt, 2592000) {
+        Ok(false) => "names",
+        Ok(true) => "expiring",
+        Err(e) => {
+            warn!(error = %e, path = %server_crt, "Failed to check certificate expiry");
+            "expiring"
+        }
+    }
+}
+
 async fn check_and_generate_ssl(telemetry: &Telemetry) -> Result<()> {
     let ssl_dir = ssl_dir();
     let server_crt = format!("{}/server.crt", ssl_dir);
 
-    if !Path::new(&server_crt).exists() {
-        info!("SSL certificates missing, generating...");
+    let reason = ssl_renewal_reason(&server_crt);
+    let before = std::fs::read(&server_crt).ok();
+
+    // Every boot: the hostnames this member is reached by can change between
+    // boots (a TCP proxy attached or replaced), and init-ssl.sh is what
+    // compares them with the certificate.
+    run_init_ssl(false).await?;
+
+    if std::fs::read(&server_crt).ok() != before {
+        info!(reason, "SSL server certificate issued");
         telemetry.send(TelemetryEvent::SslRenewed {
             node: String::env_or("PATRONI_NAME", "unknown"),
-            reason: "missing".to_string(),
+            reason: reason.to_string(),
         });
-        run_init_ssl().await?;
-        return Ok(());
-    }
-
-    let is_valid = match is_valid_x509v3_cert(&server_crt) {
-        Ok(valid) => valid,
-        Err(e) => {
-            warn!(error = %e, path = %server_crt, "Failed to validate certificate, will regenerate");
-            false
-        }
-    };
-
-    if !is_valid {
-        info!("Invalid x509v3 certificate, regenerating...");
-        telemetry.send(TelemetryEvent::SslRenewed {
-            node: String::env_or("PATRONI_NAME", "unknown"),
-            reason: "invalid".to_string(),
-        });
-        run_init_ssl().await?;
-        return Ok(());
-    }
-
-    let expires_soon = match cert_expires_within(&server_crt, 2592000) {
-        Ok(expires) => expires,
-        Err(e) => {
-            warn!(error = %e, path = %server_crt, "Failed to check certificate expiry, will regenerate");
-            true
-        }
-    };
-
-    if expires_soon {
-        info!("Certificate expiring soon, regenerating...");
-        telemetry.send(TelemetryEvent::SslRenewed {
-            node: String::env_or("PATRONI_NAME", "unknown"),
-            reason: "expiring".to_string(),
-        });
-        run_init_ssl().await?;
     }
 
     Ok(())
@@ -313,37 +318,17 @@ async fn main() -> Result<()> {
         let ssl_dir = ssl_dir();
         let server_crt = format!("{}/server.crt", ssl_dir);
 
+        // Keep the certificates right for this boot: init-ssl.sh re-issues
+        // a server certificate that is expiring, damaged, or does not name
+        // the hostnames this service is reached by, and keeps the CA.
+        // Certificates only: postgresql.conf is handled just below.
         if Path::new(&server_crt).exists() {
-            match is_valid_x509v3_cert(&server_crt) {
-                Ok(false) => {
-                    info!("Invalid certificate, regenerating...");
-                    run_init_ssl().await?;
-                }
-                Err(e) => {
-                    warn!(error = %e, path = %server_crt, "Failed to validate certificate, regenerating...");
-                    run_init_ssl().await?;
-                }
-                Ok(true) => {}
-            }
-        }
-
-        if Path::new(&server_crt).exists() {
-            match cert_expires_within(&server_crt, 2592000) {
-                Ok(true) => {
-                    info!("Certificate expiring, regenerating...");
-                    run_init_ssl().await?;
-                }
-                Err(e) => {
-                    warn!(error = %e, path = %server_crt, "Failed to check certificate expiry, regenerating...");
-                    run_init_ssl().await?;
-                }
-                Ok(false) => {}
-            }
+            run_init_ssl(true).await?;
         }
 
         if Path::new(&postgres_conf_file).exists() && !Path::new(&server_crt).exists() {
             info!("Database missing certificate, generating...");
-            run_init_ssl().await?;
+            run_init_ssl(false).await?;
         }
 
         // Re-apply the ssl settings when the certificate exists but
