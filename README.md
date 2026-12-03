@@ -797,8 +797,50 @@ This template supports PostgreSQL 14, 15, 16, 17, and 18. To upgrade:
 
 - All passwords are auto-generated and encrypted at rest
 - Private networking isolates cluster from public internet
-- SSL enabled by default for PostgreSQL connections
+- SSL enabled by default for PostgreSQL connections; see [TLS certificates](#tls-certificates) for verifying the server
 - Recommend enabling Railway's 2FA for project access
+
+### TLS certificates
+
+Each Postgres member keeps its own certificate authority (`root.crt`,
+`root.key`) and a server certificate signed by it in
+`/var/lib/postgresql/data/certs`. `init-ssl.sh` runs before Patroni on every
+boot and keeps them right. It is the same logic as
+[postgres-ssl](https://github.com/railwayapp-templates/postgres-ssl#certificates).
+
+The server certificate names:
+
+| Name | Source |
+| --- | --- |
+| `localhost` | always |
+| the member's private domain | `RAILWAY_PRIVATE_DOMAIN` |
+| the member's public TCP proxy domain, if it has one | `RAILWAY_TCP_PROXY_DOMAIN` |
+| anything else | `SSL_CERT_EXTRA_SANS`, comma- or space-separated hostnames or IP addresses |
+
+It is issued again when it expires within 30 days, when those names change,
+or when it was issued by an older image (those were marked as a CA, which
+rustls refuses in a server certificate). A new server certificate is signed
+by the CA already on the volume, so a client that holds `root.crt` keeps
+verifying the member. The CA is replaced only when it is missing, damaged or
+within 30 days of expiry. `SSL_CERT_DAYS` (820) and `SSL_CA_DAYS` (3650) set
+the lifetimes.
+
+**Verifying through HAProxy.** HAProxy and the TCP proxy forward bytes, so a
+client that connects to HAProxy ends its TLS session at whichever member is
+the primary. For `sslmode=verify-full` through HAProxy's hostnames:
+
+1. Set `SSL_CERT_EXTRA_SANS` on every member to the names clients dial, for
+   example `${{Postgres HA.RAILWAY_PRIVATE_DOMAIN}},${{Postgres HA.RAILWAY_TCP_PROXY_DOMAIN}}`
+   (`Postgres HA` is the HAProxy service in the template), and redeploy the
+   members.
+2. Give the client every member's `root.crt` in one file. Each member has its
+   own CA, and after a failover the client meets a different one. libpq reads
+   all the certificates in `sslrootcert`.
+
+A member's `root.crt` is public. Read it from a shell in the member
+(`cat /var/lib/postgresql/data/certs/root.crt`) or with
+`SELECT pg_read_file('/var/lib/postgresql/data/certs/root.crt')` while
+connected to that member. Every boot logs its sha256 fingerprint.
 
 ### Control-plane authentication
 

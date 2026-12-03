@@ -8059,7 +8059,135 @@ t_ha_start_order_etcd1_wiped_peers_up() {
   so_etcd1_wiped_case "${FUNCNAME[0]}" "t-so-e1up-${PG_VERSION}" 0
 }
 
+# ----- certificates ----------------------------------------------------------
+#
+# HAProxy and the TCP proxy forward bytes, so a client ends its TLS session at
+# a Postgres member and verifies the certificate init-ssl.sh issued there.
+# These tests dial a member by the names it is reached by (docker network
+# aliases stand in for the public proxy domain and for a name in front of the
+# member) from a second container that holds nothing but a copy of root.crt.
+
+HA_SSL_CERTS_DIR=/var/lib/postgresql/data/certs
+
+ha_ssl_ca_pem() { docker exec "$1" cat "$HA_SSL_CERTS_DIR/root.crt"; }
+ha_ssl_ca_fingerprint() {
+  docker exec "$1" openssl x509 -noout -fingerprint -sha256 -in "$HA_SSL_CERTS_DIR/root.crt" | cut -d= -f2
+}
+
+# ha_ssl_verify_full <host> <ca pem>: a client with only the CA, verifying
+# both the chain and the hostname it dialed. Prints psql's output.
+#
+# Patroni reports the leader before Postgres takes TCP connections again
+# (it restarts Postgres once after a boot to apply pending settings), so a
+# refused or not-yet-ready connection is retried; a TLS verdict never is.
+ha_ssl_verify_full() {
+  local host="$1" ca="$2" out attempt
+  for attempt in $(seq 1 30); do
+    out=$(docker run --rm --label "$HA_LABEL" --network "$NET" \
+      -e "CA_PEM=$ca" -e PGPASSWORD=test -e PGCONNECT_TIMEOUT=10 \
+      --entrypoint bash "$IMAGE" -c \
+      'printf "%s\n" "$CA_PEM" > /tmp/root.crt && psql "host='"$host"' user=postgres dbname=postgres sslmode=verify-full sslrootcert=/tmp/root.crt" -At -c "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"' 2>&1)
+    case "$out" in
+      *"Connection refused"*|*"the database system is"*|*"server closed the connection"*) sleep 2 ;;
+      *) break ;;
+    esac
+  done
+  echo "$out"
+}
+
+t_ha_ssl_member_certificate_names_and_keeps_ca() {
+  local t="${FUNCNAME[0]}"
+  local scope=t-hassl-${PG_VERSION}
+  local n="${scope}-pg-1" vol="${scope}-pg-1-vol"
+  local proxy_name="hopper.proxy.rlwy.net" edge_name="haproxy.railway.internal" edge2_name="edge2.railway.internal"
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  new_volume "$vol"
+  local aliases=(--network-alias "$proxy_name" --network-alias "$edge_name" --network-alias "$edge2_name")
+
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not become leader"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+
+  local ca fp out host
+  ca=$(ha_ssl_ca_pem "$n"); fp=$(ha_ssl_ca_fingerprint "$n")
+  # The member's own private domain, the public proxy, and the name in front.
+  for host in "$n" "$proxy_name" "$edge_name"; do
+    out=$(ha_ssl_verify_full "$host" "$ca")
+    if ! assert_eq "$out" "t" "sslmode=verify-full must connect when dialing $host"; then
+      ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+    fi
+  done
+  out=$(ha_ssl_verify_full "$edge2_name" "$ca")
+  if ! assert_contains "$out" "does not match host name" "a hostname outside the certificate must be refused"; then
+    ko "$t" ""; teardown_scope "$scope"; return
+  fi
+  # A server certificate marked as a CA is refused by strict verifiers (rustls).
+  out=$(docker exec "$n" openssl verify -x509_strict -purpose sslserver -CAfile "$HA_SSL_CERTS_DIR/root.crt" "$HA_SSL_CERTS_DIR/server.crt" 2>&1)
+  if ! assert_contains "$out" ": OK" "the chain must pass openssl's strict server verification"; then
+    ko "$t" ""; teardown_scope "$scope"; return
+  fi
+
+  # A restart that changes nothing keeps the certificate; one that changes
+  # the names re-issues it under the same CA.
+  local serial
+  serial=$(docker exec "$n" openssl x509 -noout -serial -in "$HA_SSL_CERTS_DIR/server.crt")
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not come back"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  if ! assert_eq "$(docker exec "$n" openssl x509 -noout -serial -in "$HA_SSL_CERTS_DIR/server.crt")" "$serial" "an unchanged member must keep its server certificate"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name,$edge2_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not come back with a new name"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  if ! assert_eq "$(ha_ssl_ca_fingerprint "$n")" "$fp" "a new hostname must not replace the CA clients pinned"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  out=$(ha_ssl_verify_full "$edge2_name" "$ca")
+  if ! assert_eq "$out" "t" "verify-full through the added name with the CA pinned before it existed"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+
+  # Volumes created before this change: a CA:TRUE server certificate for
+  # localhost only, and a CA that every renewal used to replace. The next
+  # boot must fix the certificate and keep that CA.
+  docker rm -f "$n" >/dev/null 2>&1 || true
+  docker run --rm --label "$HA_LABEL" -u root -v "$vol:/var/lib/postgresql/data" --entrypoint bash "$IMAGE" -c '
+    set -e; cd '"$HA_SSL_CERTS_DIR"'
+    for f in root.crt root.key server.crt server.key server.csr v3.ext; do : > "$f"; done
+    openssl req -new -x509 -days 820 -nodes -text -out root.crt -keyout root.key -subj "/CN=root-ca" 2>/dev/null
+    chmod og-rwx root.key
+    openssl req -new -nodes -text -out server.csr -keyout server.key -subj "/CN=localhost" 2>/dev/null
+    chown postgres:postgres server.key; chmod og-rwx server.key
+    printf "[v3_req]\nauthorityKeyIdentifier = keyid, issuer\nbasicConstraints = critical, CA:TRUE\nkeyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment\nsubjectAltName = DNS:localhost\n" > v3.ext
+    openssl x509 -req -in server.csr -extfile v3.ext -extensions v3_req -text -days 820 -CA root.crt -CAkey root.key -CAcreateserial -out server.crt 2>/dev/null
+    chown postgres:postgres server.crt' || { ko "$t" "could not write the legacy certificates"; teardown_scope "$scope"; return; }
+  ca=$(docker run --rm --label "$HA_LABEL" -u root -v "$vol:/var/lib/postgresql/data" --entrypoint cat "$IMAGE" "$HA_SSL_CERTS_DIR/root.crt")
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not boot on the legacy certificates"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  for host in "$n" "$proxy_name" "$edge_name"; do
+    out=$(ha_ssl_verify_full "$host" "$ca")
+    if ! assert_eq "$out" "t" "verify-full with the legacy CA a client already holds, dialing $host"; then
+      ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+    fi
+  done
+
+  ok "$t"
+  teardown_scope "$scope"
+  docker volume rm "$vol" >/dev/null 2>&1 || true
+}
+
 ALL_TESTS=(
+  t_ha_ssl_member_certificate_names_and_keeps_ca
   t_ha_half_stanza_preserves_path_across_failover
   t_standalone_half_stanza_takes_new_full
   t_standalone_invalid_repo_marker_is_rederived
