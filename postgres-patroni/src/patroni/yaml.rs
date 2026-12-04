@@ -137,7 +137,7 @@ pub fn generate_patroni_config(config: &Config, wal_level: &str) -> String {
     // The key exchange groups are this member's own setting for the same
     // reason: what its OpenSSL can offer is a property of its image.
     let ssl_groups_param = match &config.ssl_groups {
-        Some(groups) => format!("    ssl_groups: \"{}\"\n", yaml_quote(groups)),
+        Some((setting, value)) => format!("    {setting}: \"{}\"\n", yaml_quote(value)),
         None => String::new(),
     };
 
@@ -485,11 +485,14 @@ mod tests {
         let without = generate_patroni_config(&config, "replica");
         assert!(!without.contains("ssl_groups"), "{without}");
 
-        config.ssl_groups = Some(crate::DEFAULT_SSL_GROUPS.into());
+        config.ssl_groups = Some(("ssl_groups", crate::DEFAULT_SSL_GROUPS.into()));
         let with = generate_patroni_config(&config, "replica");
         let local = with.split("\npostgresql:\n").nth(1).expect("local section");
         assert!(
-            local.contains("    ssl_groups: \"X25519MLKEM768/X25519:prime256v1\"\n"),
+            local.contains(&format!(
+                "    ssl_groups: \"{}\"\n",
+                crate::DEFAULT_SSL_GROUPS
+            )),
             "{local}"
         );
         // Never through DCS: a member on an older image must not be handed it.
@@ -498,8 +501,18 @@ mod tests {
         let parsed: serde_yaml::Value = serde_yaml::from_str(&with).expect("valid yaml");
         assert_eq!(
             parsed["postgresql"]["parameters"]["ssl_groups"].as_str(),
-            Some("X25519MLKEM768/X25519:prime256v1")
+            Some(crate::DEFAULT_SSL_GROUPS)
         );
+
+        // An older member's single curve renders as ssl_ecdh_curve.
+        config.ssl_groups = Some(("ssl_ecdh_curve", "secp384r1".into()));
+        let with = generate_patroni_config(&config, "replica");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&with).expect("valid yaml");
+        assert_eq!(
+            parsed["postgresql"]["parameters"]["ssl_ecdh_curve"].as_str(),
+            Some("secp384r1")
+        );
+        assert!(!with.contains("ssl_groups"), "{with}");
     }
 
     #[test]

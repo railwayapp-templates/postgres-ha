@@ -154,10 +154,12 @@ pub struct Config {
     /// parameters, which win over DCS): the DCS list read at boot plus the
     /// image libraries. `None` renders nothing. See `preload.rs`.
     pub member_preload_libraries: Option<String>,
-    /// This member's `ssl_groups` (patroni.yml local parameters): the hybrid
-    /// post-quantum key exchange first on PostgreSQL 18+, or `SSL_GROUPS`.
-    /// `None` renders nothing. See `ssl::choose_ssl_groups`.
-    pub ssl_groups: Option<String>,
+    /// This member's key exchange setting (patroni.yml local parameters),
+    /// as `(parameter, value)`: `ssl_groups` with the hybrid post-quantum
+    /// groups first on PostgreSQL 18+, or `ssl_ecdh_curve` when an older
+    /// member's `SSL_GROUPS` names one curve. `None` renders nothing. See
+    /// `ssl::choose_ssl_groups`.
+    pub ssl_groups: Option<(&'static str, String)>,
     /// This cluster's own archive bucket. Tool-agnostic name read from
     /// `WAL_ARCHIVE_BUCKET`; patroni-runner translates it (and the matching
     /// `WAL_ARCHIVE_KEY` / `_SECRET` / `_REGION` / `_ENDPOINT` / `_PATH`)
