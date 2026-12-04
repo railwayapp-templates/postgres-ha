@@ -898,7 +898,8 @@ An `ssl_groups` set for the whole cluster in DCS
 (`patronictl edit-config -p ssl_groups=...`) is left alone: a member that finds
 one at boot does not render its own, so the DCS list applies. A member picks up
 a DCS list set after it booted on its next restart. `SSL_GROUPS` on a member
-still wins over DCS.
+still wins over DCS. A member that boots while etcd does not answer cannot
+read DCS and offers the image's list until its next restart.
 
 PostgreSQL 17 and older cannot offer a hybrid
 (`ssl_ecdh_curve` takes one elliptic curve) and keep `prime256v1` unless

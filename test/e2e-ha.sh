@@ -8485,6 +8485,19 @@ t_ha_ssl_hybrid_key_exchange() {
     assert_eq "$out" "$hybrid" "with SSL_GROUPS=$bad a client must still connect" || { give_up ""; return; }
   done
 
+  # A member that boots while etcd does not answer cannot read DCS. It must
+  # still offer the hybrid groups: left to the Postgres default it would
+  # refuse a hybrid-only or P-384-only client until its next restart.
+  local e
+  for e in 1 2 3; do docker stop "${scope}-etcd-$e" >/dev/null; done
+  run_patroni_node "$scope" "$etcd_hosts" "$n"
+  for e in $(seq 1 45); do logs_match "$n" "etcd did not answer; this member" && break; sleep 2; done
+  for e in 1 2 3; do docker start "${scope}-etcd-$e" >/dev/null; done
+  wait_for_node_leader "$n" 300 && wait_for_pg_accepting "$n" 120 || { give_up "member did not come back once etcd answered again"; return; }
+  logs_match "$n" "etcd did not answer; this member" || { give_up "the member read DCS; the etcd outage did not take"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a member that booted without etcd must still offer the hybrid groups" || { give_up ""; return; }
+
   # A list set for the whole cluster in DCS is the operator's: from the
   # member's next boot it applies, and the image renders nothing over it.
   docker exec "$n" patronictl -c /etc/patroni/patroni.yml edit-config --force -p "ssl_groups=prime256v1" >/dev/null 2>&1 \
