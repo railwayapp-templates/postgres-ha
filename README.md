@@ -860,8 +860,17 @@ of each member):
 
 `SSL_GROUPS` on a member replaces its list; `SSL_GROUPS=X25519:prime256v1` is
 the previous behaviour. A value the image's OpenSSL does not accept is ignored
-with a warning. PostgreSQL 17 and older cannot do this (`ssl_ecdh_curve` takes
-one elliptic curve) and keep `prime256v1`. The certificates stay RSA.
+with a warning, and so is one with a `?name` or `-name` entry: either can leave
+the member with no group, and then every TLS connection fails.
+
+An `ssl_groups` set for the whole cluster in DCS
+(`patronictl edit-config -p ssl_groups=...`) is left alone: a member that finds
+one at boot does not render its own, so the DCS list applies. A member picks up
+a DCS list set after it booted on its next restart. `SSL_GROUPS` on a member
+still wins over DCS.
+
+PostgreSQL 17 and older cannot do this (`ssl_ecdh_curve` takes one elliptic
+curve) and keep `prime256v1`. The certificates stay RSA.
 
 ### Control-plane authentication
 

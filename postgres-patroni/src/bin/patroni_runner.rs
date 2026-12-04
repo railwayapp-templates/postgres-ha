@@ -1907,13 +1907,17 @@ async fn async_main() -> Result<()> {
         info!("Adopted cluster has wal_level=logical; preserving it in Patroni bootstrap config");
     }
 
+    // The cluster's DCS config, read once for the two local parameters below.
+    let dcs = preload::read_dcs_config(&config).await;
+
     // This member's own preload list (DCS list + image libraries), rendered
     // locally so DCS never names a library an older member's image lacks.
-    config.member_preload_libraries = preload::resolve_member_preload(&config).await;
+    config.member_preload_libraries = preload::resolve_member_preload(&dcs);
 
     // The key exchange groups this member offers: the hybrid post-quantum
-    // group first on PostgreSQL 18+, when the image's OpenSSL has it.
-    config.ssl_groups = postgres_patroni::ssl_groups_from_env();
+    // group first on PostgreSQL 18+, when the image's OpenSSL has it and
+    // neither SSL_GROUPS nor DCS says otherwise.
+    config.ssl_groups = postgres_patroni::ssl_groups_from_env(&dcs.parameter("ssl_groups"));
     if let Some(groups) = &config.ssl_groups {
         info!(ssl_groups = %groups, "TLS key exchange groups for this member");
     }
