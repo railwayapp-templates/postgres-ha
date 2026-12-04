@@ -18,6 +18,15 @@ ARG POSTGRES_VERSION=18
 # apt package names (postgresql-<major>-pgvector) are per-major only.
 ARG POSTGRES_IMAGE_TAG=${POSTGRES_VERSION}
 
+# The standalone Postgres image this one must behave exactly like when
+# PATRONI_ENABLED is not "true". Its entrypoint stack is copied in below and
+# run as-is (see "Standalone mode"), so standalone here IS postgres-ssl, not
+# a second implementation of it. The major tag on purpose: the stack is the
+# same files for every minor of a major, the major tag always exists and
+# always carries the newest of them. Override to test against a local
+# postgres-ssl build.
+ARG POSTGRES_SSL_IMAGE=ghcr.io/railwayapp-templates/postgres-ssl:${POSTGRES_VERSION}
+
 # ============================================================
 # Rust builder stage: Compile all Rust binaries (local builds)
 # ============================================================
@@ -49,6 +58,8 @@ COPY --from=rust-builder-local-output / /
 # ============================================================
 # Final stage: PostgreSQL with Patroni HA
 # ============================================================
+FROM ${POSTGRES_SSL_IMAGE} AS postgres-ssl
+
 FROM postgres:${POSTGRES_IMAGE_TAG} AS ha
 
 ARG PATRONI_VERSION=4.1.3
@@ -119,6 +130,9 @@ RUN echo "refresh key: ${APT_REFRESH}" \
     python3-pip \
     curl \
     pgbackrest \
+    ca-certificates \
+    jq \
+    tini \
     "${PGVECTOR_PKG}" \
     "${PGAUDIT_PKG}" \
     && apt-mark unhold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \
@@ -140,12 +154,32 @@ RUN pip3 install --no-cache-dir --break-system-packages \
 RUN mkdir -p /home/postgres /var/run/postgresql /etc/patroni /etc/pgbackrest \
     && chown -R postgres:postgres /home/postgres /var/run/postgresql /etc/patroni /etc/pgbackrest
 
-# Copy SSL init script, archive-push wrapper, and Rust binaries
-COPY --chmod=755 postgres-patroni/init-ssl.sh /docker-entrypoint-initdb.d/init-ssl.sh
+# ----- Standalone mode ------------------------------------------------------
+# postgres-ssl's own entrypoint stack, byte for byte, at the paths it has in
+# that image. postgres-wrapper execs `tini -g -- wrapper.sh` for a standalone
+# service whose volume Patroni never managed, so every behaviour of the
+# standalone image (PITR archive, backups and restore, major-upgrade guards
+# and follow-up work, collation repair, locks, log routing) is that image's
+# code, and a volume moves between the two images without noticing.
+COPY --from=postgres-ssl /usr/local/bin/wrapper.sh /usr/local/bin/wrapper.sh
+COPY --from=postgres-ssl /usr/local/bin/pgbackrest-backup-watcher.sh /usr/local/bin/pgbackrest-backup-watcher.sh
+COPY --from=postgres-ssl /docker-entrypoint-initdb.d/init-ssl.sh /docker-entrypoint-initdb.d/init-ssl.sh
+COPY --from=postgres-ssl /docker-entrypoint-initdb.d/99-pgbackrest-init.sh /docker-entrypoint-initdb.d/99-pgbackrest-init.sh
+COPY --from=postgres-ssl /usr/local/bin/pgbackrest-archive-push-wrapper.sh /usr/local/lib/postgres-ssl/pgbackrest-archive-push-wrapper.sh
+
+# ----- Patroni mode ---------------------------------------------------------
+# This image's own certificate script (SSL_DIR follows the mount path, and
+# it leaves postgresql.conf to Patroni).
+COPY --chmod=755 postgres-patroni/init-ssl.sh /usr/local/lib/postgres-ha/init-ssl.sh
 # /usr/local/bin precedes /usr/bin for Rust, Patroni, shell wrappers, and
 # operator commands. Leave the packaged binary intact behind the launcher.
+# (A superset of postgres-ssl's launcher, so it serves both modes.)
 COPY --chmod=755 postgres-patroni/pgbackrest-env-wrapper.sh /usr/local/bin/pgbackrest
-COPY --chmod=755 postgres-patroni/pgbackrest-archive-push-wrapper.sh /usr/local/bin/pgbackrest-archive-push-wrapper.sh
+# archive_command names one path in both images, and that path is persisted:
+# in postgres-ssl volumes ($PGDATA/conf.d) and in every cluster's Patroni
+# configuration. The two implementations differ, so the path is a dispatcher.
+COPY --chmod=755 postgres-patroni/pgbackrest-archive-push-wrapper.sh /usr/local/lib/postgres-ha/pgbackrest-archive-push-wrapper.sh
+COPY --chmod=755 postgres-patroni/pgbackrest-archive-push-dispatch.sh /usr/local/bin/pgbackrest-archive-push-wrapper.sh
 COPY --chmod=755 postgres-patroni/pgbackrest-archive-get-wrapper.sh /usr/local/bin/pgbackrest-archive-get-wrapper.sh
 COPY --chmod=755 postgres-patroni/pgbackrest-replica-restore-wrapper.sh /usr/local/bin/pgbackrest-replica-restore-wrapper.sh
 COPY --chmod=755 postgres-patroni/initdb-first-bootstrap.sh /usr/local/bin/patroni-initdb

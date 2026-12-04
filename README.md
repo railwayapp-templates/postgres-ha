@@ -639,6 +639,35 @@ patronictl -c /etc/patroni/patroni.yml switchover
 # Follow prompts to select new leader
 ```
 
+## Standalone mode
+
+With `PATRONI_ENABLED` unset (or anything but `true`) the image runs one
+plain PostgreSQL server, and on a volume Patroni never managed it runs it as
+the standalone image does, literally: the build copies
+[postgres-ssl](https://github.com/railwayapp-templates/postgres-ssl)'s
+entrypoint stack out of that image unchanged (`wrapper.sh`, the backup
+watcher, the archive wrapper, `init-ssl.sh`, the pgBackRest init script), and
+`postgres-wrapper` execs `tini -g -- wrapper.sh` with the container's
+arguments. There is one implementation of standalone Postgres, and it lives
+in postgres-ssl:
+
+- A database created by `postgres-ssl:<major>` boots on
+  `postgres-patroni:<major>` with the same variables, and back.
+- Point-in-time recovery (archive, backups, restore into an empty volume,
+  replay to a target), the major-upgrade guards and the work after an
+  upgrade, collation repair, the volume locks and `LOG_TO_STDOUT` are that
+  image's behaviour, documented in its README.
+- A change to that stack reaches this image at its next build: the build's
+  content gate hashes the copied files.
+
+`archive_command` names `/usr/local/bin/pgbackrest-archive-push-wrapper.sh`
+in both stacks, and the path is persisted on volumes and in cluster
+configuration, so that path dispatches: this image's wrapper in Patroni mode
+and on a volume Patroni has managed, postgres-ssl's otherwise.
+
+A volume Patroni HAS managed (`patroni.dynamic.json` in PGDATA) keeps this
+image's own standalone branch, described next.
+
 ## Reverting to standalone
 
 Unsetting `PATRONI_ENABLED` (what a Railway revert does) boots the same data
