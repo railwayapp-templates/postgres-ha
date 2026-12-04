@@ -78,6 +78,10 @@ ARG PATRONI_VERSION=4.1.3
 # prunes the whole minor from the pool, the daily rebuild fails loudly -
 # a human decides, never a nightly accident.
 ARG PGVECTOR_PKG_VERSION=0.8.*
+# PostGIS is pinned at its minor the same way (this image has no Postgres 13,
+# so every major takes 3.7). Its build is picked by postgis-newest-loadable.sh,
+# which checks that the library loads on the held minor (copy of postgres-ssl's).
+ARG POSTGIS_PKG_VERSION=3.7.*
 # pgaudit is deliberately NOT version-pinned (mirrors postgres-ssl). Upstream
 # keeps one release branch per Postgres major (1.5 for 13, 1.6 for 14, 1.7
 # for 15, 16.x for 16, 17.x for 17, ...) and pgdg's postgresql-<major>-pgaudit
@@ -110,6 +114,7 @@ ARG APT_REFRESH=none
 # stays in the pool. Each extension is installed at the newest build whose
 # dependencies the held minor satisfies: the latest one on the major's newest
 # minor, the build made for it on a pinned older minor.
+COPY --chmod=755 postgres-patroni/postgis-newest-loadable.sh /usr/local/bin/postgis-newest-loadable.sh
 RUN echo "refresh key: ${APT_REFRESH}" \
     && apt-mark hold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \
     && apt-get update && apt-get upgrade -y \
@@ -135,6 +140,8 @@ RUN echo "refresh key: ${APT_REFRESH}" \
     tini \
     "${PGVECTOR_PKG}" \
     "${PGAUDIT_PKG}" \
+    && POSTGIS_VERSION="$(postgis-newest-loadable.sh "${POSTGRES_VERSION}" "${POSTGIS_PKG_VERSION}")" \
+    && echo "postgis: postgresql-${POSTGRES_VERSION}-postgis-3=${POSTGIS_VERSION}" \
     && apt-mark unhold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
