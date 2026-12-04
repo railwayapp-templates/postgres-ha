@@ -141,7 +141,9 @@ pub const DEFAULT_SSL_GROUPS: &str =
 /// - DCS: a local parameter wins over DCS in Patroni, so the image's own
 ///   default is rendered only when DCS has no `ssl_groups`. An operator's
 ///   `patronictl edit-config -p ssl_groups=...` keeps applying. When etcd did
-///   not answer, nothing is rendered either: DCS may hold a list.
+///   not answer, the member cannot know, and the default is rendered: a
+///   member without the hybrid groups until its next restart is worse than
+///   one that overrides a DCS list until then.
 /// - `accepts(parameter, value)`: Postgres refuses to START on a value it
 ///   cannot use for the parameter, so a value is only used after this said
 ///   yes (see `openssl_accepts`). A rejected `SSL_GROUPS` is ignored (a bad
@@ -183,6 +185,10 @@ pub fn choose_ssl_groups(
             "ignoring SSL_GROUPS: not a group list this image can use (unknown to its OpenSSL, or a ?name or -name entry that could leave no group)"
         );
     }
+    let default = || {
+        accepts("ssl_groups", DEFAULT_SSL_GROUPS)
+            .then(|| ("ssl_groups", DEFAULT_SSL_GROUPS.to_string()))
+    };
     match dcs {
         DcsPreload::Set(Some(groups)) => {
             tracing::info!(
@@ -193,12 +199,11 @@ pub fn choose_ssl_groups(
         }
         DcsPreload::Unreachable => {
             tracing::warn!(
-                "etcd did not answer; this member leaves ssl_groups to DCS or to the Postgres default until its next boot"
+                "etcd did not answer; this member offers the image's key exchange groups until its next boot, over an ssl_groups in DCS if there is one"
             );
-            None
+            default()
         }
-        DcsPreload::Set(None) | DcsPreload::NoConfig => accepts("ssl_groups", DEFAULT_SSL_GROUPS)
-            .then(|| ("ssl_groups", DEFAULT_SSL_GROUPS.to_string())),
+        DcsPreload::Set(None) | DcsPreload::NoConfig => default(),
     }
 }
 
@@ -382,10 +387,11 @@ mod tests {
             choose_ssl_groups(Some("18"), Some("NOPE768"), &dcs, only_default),
             None
         );
-        // etcd silent: DCS may hold a list, so nothing is rendered.
+        // etcd silent: the member cannot know, and a member without the
+        // hybrid groups until its next restart is the worse outcome.
         assert_eq!(
             choose_ssl_groups(Some("18"), None, &DcsPreload::Unreachable, all),
-            None
+            groups(DEFAULT_SSL_GROUPS)
         );
         assert_eq!(
             choose_ssl_groups(Some("18"), None, &DcsPreload::NoConfig, all),
