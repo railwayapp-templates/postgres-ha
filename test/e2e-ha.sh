@@ -1705,6 +1705,47 @@ t_ha_pgaudit_preloaded_by_image() {
   teardown_scope "$scope"
 }
 
+# PostGIS ships on every member like pgvector, with no preload. The extension
+# is created on the leader; a replica answers a spatial query through the GiST
+# index, which needs the library loaded there too, and ST_Transform needs
+# PROJ's data files on the member that runs it.
+t_ha_postgis_on_replicas() {
+  local t=t_ha_postgis_on_replicas
+  local scope=t-postgis-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  if ! psql_leader "$leader" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION postgis" \
+       -c "CREATE TABLE places (id int, geom geometry(Point, 4326))" \
+       -c "INSERT INTO places VALUES (1, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326))" \
+       -c "CREATE INDEX places_geom_idx ON places USING gist (geom)" >/dev/null 2>&1; then
+    ko "$t" "CREATE EXTENSION postgis / geometry table failed on the leader"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+
+  local member hit x deadline found
+  for member in "$n1" "$n2" "$n3"; do
+    [ "$member" = "$leader" ] && continue
+    deadline=$(($(date +%s) + 60)); found=0
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      hit=$(docker exec -u postgres "$member" psql -Atq -c "SET enable_seqscan = off" \
+        -c "SELECT id FROM places WHERE ST_DWithin(geom, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326), 0.01)" 2>/dev/null)
+      if [ "$hit" = "1" ]; then found=1; break; fi
+      sleep 2
+    done
+    [ "$found" = "1" ] || { ko "$t" "replica $member did not answer the indexed spatial query (got '$hit')"; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
+    x=$(docker exec -u postgres "$member" psql -Atq -c "SELECT round(ST_X(ST_Transform(geom, 3857))) FROM places" 2>&1)
+    assert_eq "$x" "-5190828" "ST_Transform reaches PROJ's data on $member" || { ko "$t" ""; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
+  done
+
+  ok "$t"
+  note "leader=$leader; postgis created on the leader; both replicas answered the GiST query and ST_Transform"
+  teardown_scope "$scope"
+}
+
 # A cluster whose members run different images, the state a rolling redeploy,
 # the PITR enable flow (replicas first, switchover, former leader last) or a
 # member pinned to an older tag leaves for a while. The two older members run
@@ -8484,6 +8525,7 @@ ALL_TESTS=(
   t_ha_replica_watcher_no_op
   t_ha_track_commit_timestamp_seeded
   t_ha_pgaudit_preloaded_by_image
+  t_ha_postgis_on_replicas
   t_ha_mixed_image_preload
   t_ha_per_cluster_path_marker
   t_ha_recovery_source_conf_isolation

@@ -12,7 +12,7 @@ This template deploys a production-ready, highly-available PostgreSQL cluster on
 - **Automatic recovery** - failed nodes rejoin as replicas
 - **Health monitoring** - Patroni REST API for cluster status
 - **Multi-version support** - PostgreSQL 14, 15, 16, 17, and 18
-- **pgvector and pgaudit** bundled (pgaudit opt-in, see [Extensions](#extensions))
+- **pgvector, PostGIS and pgaudit** bundled (pgaudit opt-in, see [Extensions](#extensions))
 
 ## Architecture
 
@@ -478,11 +478,12 @@ Control-plane credentials (see [Control-plane authentication](#control-plane-aut
 
 ### Extensions
 
-Besides Postgres's contrib modules, the image ships pgvector and pgaudit
-(PGDG's `postgresql-<major>-pgvector` and `postgresql-<major>-pgaudit`), the
-same set as the standalone postgres-ssl image. Both are a `CREATE EXTENSION`
-away on the primary (`vector`, `pgaudit`), from psql or the dashboard's
-Extensions card.
+Besides Postgres's contrib modules, the image ships pgvector, PostGIS and
+pgaudit (PGDG's `postgresql-<major>-pgvector`, `postgresql-<major>-postgis-3`
+and `postgresql-<major>-pgaudit`), the same set as the standalone postgres-ssl
+image. Each is a `CREATE EXTENSION` away on the primary (`vector`, `postgis`,
+`pgaudit`), from psql or the dashboard's Extensions card. Replicas need no
+step: the catalog replicates and every member's image carries the library.
 
 pgaudit refuses to load any way but `shared_preload_libraries`, so the image
 preloads it next to `pg_stat_statements`. It does so per member: at boot each
