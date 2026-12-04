@@ -28,7 +28,35 @@ use serde_json::Value;
 use std::time::Duration;
 use tracing::{info, warn};
 
-/// What DCS says about `shared_preload_libraries`, read before Patroni starts.
+/// The cluster's config key in DCS, read once before Patroni starts.
+#[derive(Debug, PartialEq)]
+pub enum DcsConfig {
+    /// The config key exists.
+    Read(Value),
+    /// etcd answered and has no config key.
+    NoConfig,
+    /// No etcd host answered within the wait.
+    Unreachable,
+}
+
+impl DcsConfig {
+    /// What DCS says about one `postgresql.parameters` entry.
+    pub fn parameter(&self, name: &str) -> DcsPreload {
+        match self {
+            DcsConfig::Read(config) => DcsPreload::Set(
+                config
+                    .pointer(&format!("/postgresql/parameters/{name}"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            ),
+            DcsConfig::NoConfig => DcsPreload::NoConfig,
+            DcsConfig::Unreachable => DcsPreload::Unreachable,
+        }
+    }
+}
+
+/// What DCS says about one parameter (`shared_preload_libraries`, and
+/// `ssl_groups` in `crate::ssl`), read before Patroni starts.
 #[derive(Debug, PartialEq)]
 pub enum DcsPreload {
     /// The cluster's config key exists; the parameter may still be unset.
@@ -87,25 +115,25 @@ struct Kv {
     value: Option<String>,
 }
 
-/// `shared_preload_libraries` out of an etcd range response body for the
-/// config key. `None` when the body is not a range response at all.
-fn parse_range_body(body: &str) -> Option<DcsPreload> {
+/// The config key out of an etcd range response body. `None` when the body
+/// is not a range response at all.
+fn parse_config_body(body: &str) -> Option<DcsConfig> {
     let response: RangeResponse = serde_json::from_str(body).ok()?;
     let Some(kv) = response.kvs.and_then(|kvs| kvs.into_iter().next()) else {
-        return Some(DcsPreload::NoConfig);
+        return Some(DcsConfig::NoConfig);
     };
     let raw = BASE64.decode(kv.value.unwrap_or_default()).ok()?;
-    let config: Value = serde_json::from_slice(&raw).ok()?;
-    let value = config
-        .pointer("/postgresql/parameters/shared_preload_libraries")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    Some(DcsPreload::Set(value))
+    serde_json::from_slice(&raw).ok().map(DcsConfig::Read)
+}
+
+#[cfg(test)]
+fn parse_range_body(body: &str) -> Option<DcsPreload> {
+    parse_config_body(body).map(|dcs| dcs.parameter("shared_preload_libraries"))
 }
 
 /// Read `/service/<scope>/config` from etcd, trying every host, for up to
 /// about 30 s (etcd may still be coming up next to this member).
-pub async fn read_dcs_preload(config: &Config) -> DcsPreload {
+pub async fn read_dcs_config(config: &Config) -> DcsConfig {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
@@ -113,7 +141,7 @@ pub async fn read_dcs_preload(config: &Config) -> DcsPreload {
         Ok(client) => client,
         Err(e) => {
             warn!(error = %e, "preload: could not build the etcd client");
-            return DcsPreload::Unreachable;
+            return DcsConfig::Unreachable;
         }
     };
     let key = BASE64.encode(format!("/service/{}/config", config.scope).as_bytes());
@@ -126,18 +154,18 @@ pub async fn read_dcs_preload(config: &Config) -> DcsPreload {
             if !response.status().is_success() {
                 continue;
             }
-            if let Some(found) = parse_range_body(&response.text().await.unwrap_or_default()) {
+            if let Some(found) = parse_config_body(&response.text().await.unwrap_or_default()) {
                 return found;
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    DcsPreload::Unreachable
+    DcsConfig::Unreachable
 }
 
 /// Decide and log this member's local preload list.
-pub async fn resolve_member_preload(config: &Config) -> Option<String> {
-    let dcs = read_dcs_preload(config).await;
+pub fn resolve_member_preload(dcs: &DcsConfig) -> Option<String> {
+    let dcs = dcs.parameter("shared_preload_libraries");
     let local = local_preload_value(&dcs);
     match (&dcs, &local) {
         (DcsPreload::Unreachable, _) => warn!(
