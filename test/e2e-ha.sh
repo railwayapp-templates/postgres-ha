@@ -8271,7 +8271,7 @@ t_ha_ssl_hybrid_key_exchange() {
   local t="${FUNCNAME[0]}"
   local scope=t-hapq-${PG_VERSION}
   local n="${scope}-pg-1" vol="${scope}-pg-1-vol"
-  local hybrid=X25519MLKEM768 default="X25519MLKEM768/X25519:prime256v1" out
+  local hybrid=X25519MLKEM768 default="X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1" out
   local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
   new_volume "$vol"
 
@@ -8293,6 +8293,15 @@ t_ha_ssl_hybrid_key_exchange() {
     assert_eq "$out" "0" "PostgreSQL $PG_VERSION has no ssl_groups; patroni.yml must not carry one" || { give_up ""; return; }
     out=$(ha_ssl_group "$n")
     assert_eq "$out" "prime256v1" "PostgreSQL $PG_VERSION keeps its classical key exchange" || { give_up ""; return; }
+    # One curve is opt-in: SSL_GROUPS=secp384r1 (CNSA 1.0) becomes
+    # ssl_ecdh_curve, and a client without P-384 is then refused.
+    boot -e "SSL_GROUPS=secp384r1" || { give_up "member did not come back with SSL_GROUPS=secp384r1"; return; }
+    out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_ecdh_curve")
+    assert_eq "$out" "secp384r1" "SSL_GROUPS with one curve must set ssl_ecdh_curve" || { give_up ""; return; }
+    out=$(ha_ssl_group "$n")
+    assert_eq "$out" "secp384r1" "a default client must get P-384" || { give_up ""; return; }
+    out=$(ha_ssl_group "$n" -groups X25519:prime256v1)
+    assert_eq "$out" "refused" "a client without P-384 is refused, which is why this is opt-in" || { give_up ""; return; }
     ok "$t"; teardown_scope "$scope"; docker volume rm "$vol" >/dev/null 2>&1 || true
     return
   fi
@@ -8305,6 +8314,11 @@ t_ha_ssl_hybrid_key_exchange() {
   assert_eq "$out" "$hybrid" "a client offering only the hybrid group must connect" || { give_up ""; return; }
   out=$(ha_ssl_group "$n" -groups "*X25519:$hybrid")
   assert_eq "$out" "$hybrid" "a client that supports the hybrid group must get it even when its key share is X25519" || { give_up ""; return; }
+  # CNSA: the P-384 / ML-KEM-1024 hybrid, and P-384 for a classical client.
+  out=$(ha_ssl_group "$n" -groups SecP384r1MLKEM1024)
+  assert_eq "$out" "SecP384r1MLKEM1024" "a CNSA 2.0 client must get P-384 + ML-KEM-1024" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups secp384r1)
+  assert_eq "$out" "secp384r1" "a CNSA 1.0 client must get P-384" || { give_up ""; return; }
   out=$(ha_ssl_group "$n" -groups X25519)
   assert_eq "$out" "X25519" "a client without the hybrid group must keep X25519" || { give_up ""; return; }
   out=$(ha_ssl_group "$n" -groups prime256v1)

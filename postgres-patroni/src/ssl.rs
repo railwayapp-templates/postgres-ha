@@ -112,45 +112,70 @@ pub fn cert_expires_within(cert_path: &str, seconds: u64) -> Result<bool> {
 }
 
 /// The key exchange groups a PostgreSQL 18+ member offers when `SSL_GROUPS`
-/// does not say otherwise: the hybrid post-quantum group first, then the two
-/// classical groups PostgreSQL offers by default. The `/` makes OpenSSL ask a
-/// client for the hybrid group whenever the client supports it, also when
-/// the client's first key share is a classical one.
-pub const DEFAULT_SSL_GROUPS: &str = "X25519MLKEM768/X25519:prime256v1";
+/// does not say otherwise: the hybrid post-quantum groups first, then the
+/// classical ones. The `/` makes OpenSSL ask a client for a hybrid group
+/// whenever the client supports one, also when the client's first key share
+/// is a classical one.
+/// - `X25519MLKEM768`: what OpenSSL 3.5, Go, Chrome and Firefox offer.
+/// - `SecP384r1MLKEM1024`: P-384 + ML-KEM-1024, the CNSA 2.0 sizes.
+/// - `secp384r1`: CNSA 1.0, for a classical client that offers it.
+///
+/// X25519 and P-256 stay last: refusing them would refuse clients.
+pub const DEFAULT_SSL_GROUPS: &str =
+    "X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1";
 
-/// The `ssl_groups` value for this member, or `None` to leave the parameter
-/// alone.
+/// The key exchange setting for this member, as `(parameter, value)`, or
+/// `None` to leave both parameters alone.
 ///
 /// Traffic recorded today can be decrypted later by whoever breaks its key
 /// exchange, and a quantum computer breaks every classical one, so a member
-/// that can offer the hybrid group does. Three things decide:
+/// that can offer the hybrid groups does. Three things decide:
 /// - the major: `ssl_groups` exists from PostgreSQL 18. Older majors have
-///   `ssl_ecdh_curve`, which takes one elliptic curve and nothing else;
+///   `ssl_ecdh_curve`, which takes one elliptic curve: they keep P-256
+///   unless `SSL_GROUPS` names one curve (`secp384r1` for CNSA 1.0). That is
+///   opt-in because one curve refuses every client that does not offer it;
 /// - `SSL_GROUPS`, which replaces the list (`X25519:prime256v1` is the
 ///   previous behaviour);
-/// - `accepts`: Postgres refuses to START on a list its OpenSSL rejects, so a
-///   list is only used after OpenSSL accepted it. A rejected `SSL_GROUPS`
+/// - `accepts`: Postgres refuses to START on a value its OpenSSL rejects, so
+///   a value is only used after OpenSSL accepted it. A rejected `SSL_GROUPS`
 ///   falls back to the default (a bad value must never stop the database);
-///   a rejected default means this OpenSSL lacks the hybrid group.
+///   a rejected default means this OpenSSL lacks the hybrid groups.
 pub fn choose_ssl_groups(
     image_major: Option<&str>,
     requested: Option<&str>,
     accepts: impl Fn(&str) -> bool,
-) -> Option<String> {
+) -> Option<(&'static str, String)> {
     let major: u32 = image_major?.trim().parse().ok()?;
+    let requested = requested.map(str::trim).filter(|s| !s.is_empty());
     if major < 18 {
+        let curve = requested?;
+        if curve.contains([':', '/', ',']) {
+            tracing::warn!(
+                ssl_groups = %curve,
+                major,
+                "ignoring SSL_GROUPS: this PostgreSQL takes one curve (ssl_ecdh_curve)"
+            );
+            return None;
+        }
+        if accepts(curve) {
+            return Some(("ssl_ecdh_curve", curve.to_string()));
+        }
+        tracing::warn!(
+            ssl_groups = %curve,
+            "ignoring SSL_GROUPS: this OpenSSL does not accept it as a curve"
+        );
         return None;
     }
-    if let Some(requested) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(requested) = requested {
         if accepts(requested) {
-            return Some(requested.to_string());
+            return Some(("ssl_groups", requested.to_string()));
         }
         tracing::warn!(
             ssl_groups = %requested,
             "ignoring SSL_GROUPS: this OpenSSL does not accept it as a group list; using the default"
         );
     }
-    accepts(DEFAULT_SSL_GROUPS).then(|| DEFAULT_SSL_GROUPS.to_string())
+    accepts(DEFAULT_SSL_GROUPS).then(|| ("ssl_groups", DEFAULT_SSL_GROUPS.to_string()))
 }
 
 /// Whether the image's OpenSSL accepts `list` as a TLS group list.
@@ -185,7 +210,7 @@ pub fn openssl_accepts_groups(list: &str) -> bool {
 }
 
 /// `ssl_groups` for this member, from the image's major and `SSL_GROUPS`.
-pub fn ssl_groups_from_env() -> Option<String> {
+pub fn ssl_groups_from_env() -> Option<(&'static str, String)> {
     let major = crate::major_upgrade::image_major();
     let requested = std::env::var("SSL_GROUPS").ok();
     choose_ssl_groups(
@@ -199,26 +224,46 @@ pub fn ssl_groups_from_env() -> Option<String> {
 mod tests {
     use super::*;
 
+    fn groups(value: &str) -> Option<(&'static str, String)> {
+        Some(("ssl_groups", value.to_string()))
+    }
+
     #[test]
     fn hybrid_key_exchange_is_offered_first_from_postgres_18() {
         let all = |_: &str| true;
         assert_eq!(
-            choose_ssl_groups(Some("18"), None, all).as_deref(),
-            Some(DEFAULT_SSL_GROUPS)
+            choose_ssl_groups(Some("18"), None, all),
+            groups(DEFAULT_SSL_GROUPS)
         );
         assert_eq!(
-            choose_ssl_groups(Some("19"), Some("  "), all).as_deref(),
-            Some(DEFAULT_SSL_GROUPS)
+            choose_ssl_groups(Some("19"), Some("  "), all),
+            groups(DEFAULT_SSL_GROUPS)
         );
-        assert!(DEFAULT_SSL_GROUPS.starts_with("X25519MLKEM768/"));
+        let (hybrids, classical) = DEFAULT_SSL_GROUPS.split_once('/').unwrap();
+        assert_eq!(hybrids, "X25519MLKEM768:SecP384r1MLKEM1024");
+        // Nothing a client could use before is removed.
+        assert!(classical.contains("X25519") && classical.ends_with("prime256v1"));
     }
 
     #[test]
-    fn older_majors_have_no_group_list_to_set() {
-        // ssl_ecdh_curve takes one elliptic curve; SSL_GROUPS must not reach it.
+    fn older_majors_keep_their_curve_unless_ssl_groups_names_one() {
         let all = |_: &str| true;
         assert_eq!(choose_ssl_groups(Some("17"), None, all), None);
-        assert_eq!(choose_ssl_groups(Some("17"), Some("X25519"), all), None);
+        assert_eq!(
+            choose_ssl_groups(Some("17"), Some(" secp384r1 "), all),
+            Some(("ssl_ecdh_curve", "secp384r1".to_string()))
+        );
+        // ssl_ecdh_curve takes one curve; a list would stop Postgres.
+        assert_eq!(
+            choose_ssl_groups(Some("16"), Some(DEFAULT_SSL_GROUPS), all),
+            None
+        );
+        assert_eq!(
+            choose_ssl_groups(Some("16"), Some("X25519:prime256v1"), all),
+            None
+        );
+        let none = |_: &str| false;
+        assert_eq!(choose_ssl_groups(Some("17"), Some("secp384r1"), none), None);
         assert_eq!(choose_ssl_groups(None, None, all), None);
         assert_eq!(choose_ssl_groups(Some("eighteen"), None, all), None);
     }
@@ -227,8 +272,8 @@ mod tests {
     fn ssl_groups_variable_replaces_the_list_when_openssl_accepts_it() {
         let all = |_: &str| true;
         assert_eq!(
-            choose_ssl_groups(Some("18"), Some(" X25519:prime256v1 "), all).as_deref(),
-            Some("X25519:prime256v1")
+            choose_ssl_groups(Some("18"), Some(" X25519:prime256v1 "), all),
+            groups("X25519:prime256v1")
         );
     }
 
@@ -237,8 +282,8 @@ mod tests {
         // Postgres refuses to start on such a list.
         let only_default = |l: &str| l == DEFAULT_SSL_GROUPS;
         assert_eq!(
-            choose_ssl_groups(Some("18"), Some("NOPE768:X25519"), only_default).as_deref(),
-            Some(DEFAULT_SSL_GROUPS)
+            choose_ssl_groups(Some("18"), Some("NOPE768:X25519"), only_default),
+            groups(DEFAULT_SSL_GROUPS)
         );
         let none = |_: &str| false;
         assert_eq!(choose_ssl_groups(Some("18"), None, none), None);

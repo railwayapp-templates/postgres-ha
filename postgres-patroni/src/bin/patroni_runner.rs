@@ -1911,11 +1911,11 @@ async fn async_main() -> Result<()> {
     // locally so DCS never names a library an older member's image lacks.
     config.member_preload_libraries = preload::resolve_member_preload(&config).await;
 
-    // The key exchange groups this member offers: the hybrid post-quantum
-    // group first on PostgreSQL 18+, when the image's OpenSSL has it.
+    // The key exchange this member offers: the hybrid post-quantum groups
+    // first on PostgreSQL 18+, when the image's OpenSSL has them.
     config.ssl_groups = postgres_patroni::ssl_groups_from_env();
-    if let Some(groups) = &config.ssl_groups {
-        info!(ssl_groups = %groups, "TLS key exchange groups for this member");
+    if let Some((setting, value)) = &config.ssl_groups {
+        info!(setting, value = %value, "TLS key exchange for this member");
     }
 
     // Generate and write Patroni config
