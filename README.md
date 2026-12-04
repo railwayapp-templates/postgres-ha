@@ -861,7 +861,15 @@ of each member):
 `SSL_GROUPS` on a member replaces its list; `SSL_GROUPS=X25519:prime256v1` is
 the previous behaviour. A value the image's OpenSSL does not accept is ignored
 with a warning. PostgreSQL 17 and older cannot do this (`ssl_ecdh_curve` takes
-one elliptic curve) and keep `prime256v1`. The certificates stay RSA.
+one elliptic curve) and keep `prime256v1`.
+
+### Certificate keys
+
+Keys are ECDSA P-384 and signatures SHA-384, as NSA's CNSA 1.0 asks
+(RSA-2048 and SHA-256 fall short of it). A member created by an older image
+keeps its RSA CA, so the `root.crt` clients already hold keeps working; its
+server certificate is re-issued with a P-384 key, signed by that CA, on the
+next boot (telemetry reason `key`). A new CA is P-384.
 
 ### Control-plane authentication
 

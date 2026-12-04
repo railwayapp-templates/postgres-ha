@@ -72,6 +72,18 @@ pub fn is_valid_x509v3_cert(cert_path: &str) -> Result<bool> {
     Ok(is_valid)
 }
 
+/// Whether the certificate's key is ECDSA P-384, the key init-ssl.sh issues.
+/// Certificates from earlier images carry an RSA-2048 key and are re-issued.
+pub fn cert_key_is_p384(cert_path: &str) -> Result<bool> {
+    let pem_data = fs::read(cert_path).context("Failed to read certificate file")?;
+    let cert = X509::from_pem(&pem_data).context("Failed to parse certificate as PEM")?;
+    let key = cert
+        .public_key()
+        .context("Failed to extract public key from certificate")?;
+    Ok(key.ec_key().ok().and_then(|ec| ec.group().curve_name())
+        == Some(openssl::nid::Nid::SECP384R1))
+}
+
 /// Check if a certificate will expire within the given seconds
 pub fn cert_expires_within(cert_path: &str, seconds: u64) -> Result<bool> {
     if !Path::new(cert_path).exists() {
@@ -247,6 +259,43 @@ mod tests {
     use openssl::x509::{X509Builder, X509NameBuilder};
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    fn self_signed_pem(pkey: &PKey<openssl::pkey::Private>) -> NamedTempFile {
+        let mut name_builder = X509NameBuilder::new().unwrap();
+        name_builder.append_entry_by_text("CN", "test").unwrap();
+        let name = name_builder.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(pkey).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        builder.sign(pkey, MessageDigest::sha384()).unwrap();
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&builder.build().to_pem().unwrap()).unwrap();
+        file
+    }
+
+    #[test]
+    fn only_p384_keys_count_as_current() {
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::nid::Nid;
+        let ec = |nid| {
+            let group = EcGroup::from_curve_name(nid).unwrap();
+            PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+        };
+        let p384 = self_signed_pem(&ec(Nid::SECP384R1));
+        assert!(cert_key_is_p384(p384.path().to_str().unwrap()).unwrap());
+        let p256 = self_signed_pem(&ec(Nid::X9_62_PRIME256V1));
+        assert!(!cert_key_is_p384(p256.path().to_str().unwrap()).unwrap());
+        let rsa = self_signed_pem(&PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap());
+        assert!(!cert_key_is_p384(rsa.path().to_str().unwrap()).unwrap());
+    }
 
     /// Create a self-signed certificate that expires in `days` days
     fn create_test_cert(days: u32) -> NamedTempFile {
