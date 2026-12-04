@@ -8340,6 +8340,32 @@ t_ha_ssl_hybrid_key_exchange() {
   out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
   assert_eq "$out" "$default" "a bad SSL_GROUPS must fall back to the default" || { give_up ""; return; }
 
+  # OpenSSL takes "?name" (skip if unknown) and "-name" (remove), and either
+  # can leave no group: Postgres would start and fail every handshake. Both
+  # are dropped like a bad value.
+  local bad
+  for bad in "?NOPE768" "X25519:-X25519"; do
+    boot -e "SSL_GROUPS=$bad" || { give_up "SSL_GROUPS=$bad stopped the member"; return; }
+    out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+    assert_eq "$out" "$default" "SSL_GROUPS=$bad must fall back to the default" || { give_up ""; return; }
+    out=$(ha_ssl_group "$n")
+    assert_eq "$out" "$hybrid" "with SSL_GROUPS=$bad a client must still connect" || { give_up ""; return; }
+  done
+
+  # A list set for the whole cluster in DCS is the operator's: from the
+  # member's next boot it applies, and the image renders nothing over it.
+  docker exec "$n" patronictl -c /etc/patroni/patroni.yml edit-config --force -p "ssl_groups=prime256v1" >/dev/null 2>&1 \
+    || { give_up "patronictl edit-config failed"; return; }
+  boot || { give_up "member did not come back after the DCS edit"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "prime256v1" "an ssl_groups set in DCS must apply after the member's next boot" || { give_up ""; return; }
+  out=$(docker exec "$n" sh -c 'grep -c ssl_groups /etc/patroni/patroni.yml' | tr -d ' ')
+  assert_eq "$out" "0" "a member must not render ssl_groups over a DCS list" || { give_up ""; return; }
+  # SSL_GROUPS on the member still wins over DCS.
+  boot -e "SSL_GROUPS=X25519" || { give_up "member did not come back with SSL_GROUPS over DCS"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "X25519" "SSL_GROUPS on the member must win over DCS" || { give_up ""; return; }
+
   ok "$t"
   teardown_scope "$scope"
   docker volume rm "$vol" >/dev/null 2>&1 || true

@@ -3,6 +3,7 @@
 //! Functions for validating SSL certificates and checking expiration.
 //! Uses the openssl crate for direct certificate parsing without subprocess calls.
 
+use crate::patroni::preload::DcsPreload;
 use anyhow::{Context, Result};
 use openssl::pkey::PKey;
 use openssl::x509::{X509StoreContext, X509};
@@ -125,24 +126,30 @@ pub const DEFAULT_SSL_GROUPS: &str =
     "X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1";
 
 /// The key exchange setting for this member, as `(parameter, value)`, or
-/// `None` to leave both parameters alone.
+/// `None` to leave both parameters to DCS (and, when DCS has none, to
+/// Postgres's own default).
 ///
 /// Traffic recorded today can be decrypted later by whoever breaks its key
 /// exchange, and a quantum computer breaks every classical one, so a member
-/// that can offer the hybrid groups does. Three things decide:
+/// that can offer the hybrid groups does. Four things decide:
 /// - the major: `ssl_groups` exists from PostgreSQL 18. Older majors have
 ///   `ssl_ecdh_curve`, which takes one elliptic curve: they keep P-256
 ///   unless `SSL_GROUPS` names one curve (`secp384r1` for CNSA 1.0). That is
 ///   opt-in because one curve refuses every client that does not offer it;
-/// - `SSL_GROUPS`, which replaces the list (`X25519:prime256v1` is the
-///   previous behaviour);
+/// - `SSL_GROUPS` on the member, which replaces the list
+///   (`X25519:prime256v1` is the previous behaviour);
+/// - DCS: a local parameter wins over DCS in Patroni, so the image's own
+///   default is rendered only when DCS has no `ssl_groups`. An operator's
+///   `patronictl edit-config -p ssl_groups=...` keeps applying. When etcd did
+///   not answer, nothing is rendered either: DCS may hold a list.
 /// - `accepts`: Postgres refuses to START on a value its OpenSSL rejects, so
 ///   a value is only used after OpenSSL accepted it. A rejected `SSL_GROUPS`
-///   falls back to the default (a bad value must never stop the database);
+///   is ignored (a bad value must never stop the database);
 ///   a rejected default means this OpenSSL lacks the hybrid groups.
 pub fn choose_ssl_groups(
     image_major: Option<&str>,
     requested: Option<&str>,
+    dcs: &DcsPreload,
     accepts: impl Fn(&str) -> bool,
 ) -> Option<(&'static str, String)> {
     let major: u32 = image_major?.trim().parse().ok()?;
@@ -172,10 +179,27 @@ pub fn choose_ssl_groups(
         }
         tracing::warn!(
             ssl_groups = %requested,
-            "ignoring SSL_GROUPS: this OpenSSL does not accept it as a group list; using the default"
+            "ignoring SSL_GROUPS: not a group list this image can use (unknown to its OpenSSL, or a ?name or -name entry that could leave no group)"
         );
     }
-    accepts(DEFAULT_SSL_GROUPS).then(|| ("ssl_groups", DEFAULT_SSL_GROUPS.to_string()))
+    match dcs {
+        DcsPreload::Set(Some(groups)) => {
+            tracing::info!(
+                dcs_ssl_groups = %groups,
+                "ssl_groups is set in DCS; this member leaves it to DCS"
+            );
+            None
+        }
+        DcsPreload::Unreachable => {
+            tracing::warn!(
+                "etcd did not answer; this member leaves ssl_groups to DCS or to the Postgres default until its next boot"
+            );
+            None
+        }
+        DcsPreload::Set(None) | DcsPreload::NoConfig => {
+            accepts(DEFAULT_SSL_GROUPS).then(|| ("ssl_groups", DEFAULT_SSL_GROUPS.to_string()))
+        }
+    }
 }
 
 /// Whether the image's OpenSSL accepts `list` as a TLS group list.
@@ -184,11 +208,19 @@ pub fn choose_ssl_groups(
 /// `ssl_groups` to, and reports a bad list before it dials anything (the
 /// socket path does not exist). The character check keeps the value safe to
 /// write into patroni.yml and postgresql.conf.
+///
+/// Two forms OpenSSL accepts are refused here: `?name` (skip a group this
+/// OpenSSL lacks) and `-name` (remove a group). Either can leave the server
+/// with no group at all, and Postgres then starts and fails every TLS
+/// handshake.
 pub fn openssl_accepts_groups(list: &str) -> bool {
     let well_formed = !list.is_empty()
         && list
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_:/?*.-".contains(c));
+            .all(|c| c.is_ascii_alphanumeric() || "_:/*.-".contains(c))
+        && list
+            .split([':', '/'])
+            .all(|group| !group.trim_start_matches('*').starts_with('-'));
     if !well_formed {
         return false;
     }
@@ -209,13 +241,15 @@ pub fn openssl_accepts_groups(list: &str) -> bool {
     }
 }
 
-/// `ssl_groups` for this member, from the image's major and `SSL_GROUPS`.
-pub fn ssl_groups_from_env() -> Option<(&'static str, String)> {
+/// The key exchange setting for this member, from the image's major,
+/// `SSL_GROUPS` and what DCS holds for `ssl_groups`.
+pub fn ssl_groups_from_env(dcs: &DcsPreload) -> Option<(&'static str, String)> {
     let major = crate::major_upgrade::image_major();
     let requested = std::env::var("SSL_GROUPS").ok();
     choose_ssl_groups(
         major.as_deref(),
         requested.as_deref(),
+        dcs,
         openssl_accepts_groups,
     )
 }
@@ -223,6 +257,8 @@ pub fn ssl_groups_from_env() -> Option<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_DCS: &DcsPreload = &DcsPreload::Set(None);
 
     fn groups(value: &str) -> Option<(&'static str, String)> {
         Some(("ssl_groups", value.to_string()))
@@ -232,11 +268,11 @@ mod tests {
     fn hybrid_key_exchange_is_offered_first_from_postgres_18() {
         let all = |_: &str| true;
         assert_eq!(
-            choose_ssl_groups(Some("18"), None, all),
+            choose_ssl_groups(Some("18"), None, NO_DCS, all),
             groups(DEFAULT_SSL_GROUPS)
         );
         assert_eq!(
-            choose_ssl_groups(Some("19"), Some("  "), all),
+            choose_ssl_groups(Some("19"), Some("  "), NO_DCS, all),
             groups(DEFAULT_SSL_GROUPS)
         );
         let (hybrids, classical) = DEFAULT_SSL_GROUPS.split_once('/').unwrap();
@@ -248,31 +284,34 @@ mod tests {
     #[test]
     fn older_majors_keep_their_curve_unless_ssl_groups_names_one() {
         let all = |_: &str| true;
-        assert_eq!(choose_ssl_groups(Some("17"), None, all), None);
+        assert_eq!(choose_ssl_groups(Some("17"), None, NO_DCS, all), None);
         assert_eq!(
-            choose_ssl_groups(Some("17"), Some(" secp384r1 "), all),
+            choose_ssl_groups(Some("17"), Some(" secp384r1 "), NO_DCS, all),
             Some(("ssl_ecdh_curve", "secp384r1".to_string()))
         );
         // ssl_ecdh_curve takes one curve; a list would stop Postgres.
         assert_eq!(
-            choose_ssl_groups(Some("16"), Some(DEFAULT_SSL_GROUPS), all),
+            choose_ssl_groups(Some("16"), Some(DEFAULT_SSL_GROUPS), NO_DCS, all),
             None
         );
         assert_eq!(
-            choose_ssl_groups(Some("16"), Some("X25519:prime256v1"), all),
+            choose_ssl_groups(Some("16"), Some("X25519:prime256v1"), NO_DCS, all),
             None
         );
         let none = |_: &str| false;
-        assert_eq!(choose_ssl_groups(Some("17"), Some("secp384r1"), none), None);
-        assert_eq!(choose_ssl_groups(None, None, all), None);
-        assert_eq!(choose_ssl_groups(Some("eighteen"), None, all), None);
+        assert_eq!(
+            choose_ssl_groups(Some("17"), Some("secp384r1"), NO_DCS, none),
+            None
+        );
+        assert_eq!(choose_ssl_groups(None, None, NO_DCS, all), None);
+        assert_eq!(choose_ssl_groups(Some("eighteen"), None, NO_DCS, all), None);
     }
 
     #[test]
     fn ssl_groups_variable_replaces_the_list_when_openssl_accepts_it() {
         let all = |_: &str| true;
         assert_eq!(
-            choose_ssl_groups(Some("18"), Some(" X25519:prime256v1 "), all),
+            choose_ssl_groups(Some("18"), Some(" X25519:prime256v1 "), NO_DCS, all),
             groups("X25519:prime256v1")
         );
     }
@@ -282,12 +321,15 @@ mod tests {
         // Postgres refuses to start on such a list.
         let only_default = |l: &str| l == DEFAULT_SSL_GROUPS;
         assert_eq!(
-            choose_ssl_groups(Some("18"), Some("NOPE768:X25519"), only_default),
+            choose_ssl_groups(Some("18"), Some("NOPE768:X25519"), NO_DCS, only_default),
             groups(DEFAULT_SSL_GROUPS)
         );
         let none = |_: &str| false;
-        assert_eq!(choose_ssl_groups(Some("18"), None, none), None);
-        assert_eq!(choose_ssl_groups(Some("18"), Some("X25519"), none), None);
+        assert_eq!(choose_ssl_groups(Some("18"), None, NO_DCS, none), None);
+        assert_eq!(
+            choose_ssl_groups(Some("18"), Some("X25519"), NO_DCS, none),
+            None
+        );
     }
 
     #[test]
@@ -295,6 +337,49 @@ mod tests {
         assert!(!openssl_accepts_groups(""));
         assert!(!openssl_accepts_groups("X25519'; DROP"));
         assert!(!openssl_accepts_groups("X25519\"\n  evil: 1"));
+    }
+    #[test]
+    fn a_list_in_dcs_is_left_to_dcs() {
+        // A local parameter wins over DCS in Patroni: rendering the default
+        // would silently override the operator's edit-config.
+        let all = |_: &str| true;
+        let dcs = DcsPreload::Set(Some("prime256v1".into()));
+        assert_eq!(choose_ssl_groups(Some("18"), None, &dcs, all), None);
+        // SSL_GROUPS on the member still wins, as documented.
+        assert_eq!(
+            choose_ssl_groups(Some("18"), Some("X25519"), &dcs, all),
+            groups("X25519")
+        );
+        // A rejected SSL_GROUPS falls back to DCS, not to the image default.
+        let only_default = |l: &str| l == DEFAULT_SSL_GROUPS;
+        assert_eq!(
+            choose_ssl_groups(Some("18"), Some("NOPE768"), &dcs, only_default),
+            None
+        );
+        // etcd silent: DCS may hold a list, so nothing is rendered.
+        assert_eq!(
+            choose_ssl_groups(Some("18"), None, &DcsPreload::Unreachable, all),
+            None
+        );
+        assert_eq!(
+            choose_ssl_groups(Some("18"), None, &DcsPreload::NoConfig, all),
+            groups(DEFAULT_SSL_GROUPS)
+        );
+    }
+
+    #[test]
+    fn group_lists_that_can_leave_no_group_are_rejected_before_openssl_runs() {
+        // OpenSSL accepts all of these, and each can leave the server with no
+        // group: Postgres would start and fail every TLS handshake.
+        for list in [
+            "?NOPE768",
+            "-X25519",
+            "X25519:-X25519",
+            "X25519/-prime256v1",
+            "**-X25519",
+        ] {
+            assert!(!openssl_accepts_groups(list), "{list}");
+        }
     }
     use openssl::asn1::Asn1Time;
     use openssl::bn::BigNum;
