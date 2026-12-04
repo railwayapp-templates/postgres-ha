@@ -904,6 +904,9 @@ PostgreSQL 17 and older cannot offer a hybrid
 `SSL_GROUPS` names one curve: `SSL_GROUPS=secp384r1` sets
 `ssl_ecdh_curve = 'secp384r1'` (CNSA 1.0). It is not the default because a
 client that does not offer P-384 is then refused.
+A name that is not an elliptic curve under its OpenSSL name (`X25519`, a
+hybrid group, `P-384`) is ignored with a warning: Postgres would not start on
+it.
 
 ### Certificate keys
 
