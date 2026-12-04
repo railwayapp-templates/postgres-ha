@@ -8074,6 +8074,15 @@ ha_ssl_ca_fingerprint() {
   docker exec "$1" openssl x509 -noout -fingerprint -sha256 -in "$HA_SSL_CERTS_DIR/root.crt" | cut -d= -f2
 }
 
+# ha_ssl_key_sig <container> <file>: "<curve or rsa> <signature algorithm>".
+ha_ssl_key_sig() {
+  docker exec "$1" openssl x509 -noout -text -in "$2" | awk '
+    /Public Key Algorithm: rsaEncryption/ { k = "rsa" }
+    /ASN1 OID:/ { k = $3 }
+    /Signature Algorithm:/ && !s { s = $3 }
+    END { print k, s }'
+}
+
 # ha_ssl_verify_full <host> <ca pem>: a client with only the CA, verifying
 # both the chain and the hostname it dialed. Prints psql's output.
 #
@@ -8128,6 +8137,13 @@ t_ha_ssl_member_certificate_names_and_keeps_ca() {
   if ! assert_contains "$out" ": OK" "the chain must pass openssl's strict server verification"; then
     ko "$t" ""; teardown_scope "$scope"; return
   fi
+  # CNSA 1.0: P-384 keys, SHA-384 signatures, for the CA and the server.
+  local file
+  for file in root.crt server.crt; do
+    if ! assert_eq "$(ha_ssl_key_sig "$n" "$HA_SSL_CERTS_DIR/$file")" "secp384r1 ecdsa-with-SHA384" "a new $file must be P-384 / SHA-384"; then
+      ko "$t" ""; teardown_scope "$scope"; return
+    fi
+  done
 
   # A restart that changes nothing keeps the certificate; one that changes
   # the names re-issues it under the same CA.
@@ -8180,6 +8196,44 @@ t_ha_ssl_member_certificate_names_and_keeps_ca() {
       ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
     fi
   done
+  if ! assert_eq "$(ha_ssl_key_sig "$n" "$HA_SSL_CERTS_DIR/server.crt")" "secp384r1 sha384WithRSAEncryption" "the re-issued server key must be P-384, signed SHA-384 by the RSA CA"; then
+    ko "$t" ""; teardown_scope "$scope"; return
+  fi
+
+  # The previous release: an RSA CA and an RSA server certificate that is
+  # otherwise current (CA:FALSE, every name). Only the key is wrong, and the
+  # next boot re-issues the server certificate alone, under the same CA.
+  fp=$(ha_ssl_ca_fingerprint "$n")
+  docker rm -f "$n" >/dev/null 2>&1 || true
+  docker run --rm --label "$HA_LABEL" -u root -v "$vol:/var/lib/postgresql/data" --entrypoint bash "$IMAGE" -c '
+    set -e; cd '"$HA_SSL_CERTS_DIR"'
+    sans=$(openssl x509 -noout -ext subjectAltName -in server.crt | tail -n +2 | tr -d " " | sed "s/IPAddress:/IP:/g")
+    openssl req -new -nodes -text -out server.csr -keyout server.key -subj "/CN=localhost" 2>/dev/null
+    chown postgres:postgres server.key; chmod og-rwx server.key
+    printf "[v3_req]\nauthorityKeyIdentifier = keyid, issuer\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\nsubjectAltName = %s\n" "$sans" > v3.ext
+    rm -f root.srl
+    openssl x509 -req -in server.csr -extfile v3.ext -extensions v3_req -text -days 820 -CA root.crt -CAkey root.key -CAcreateserial -out server.crt 2>/dev/null
+    chown postgres:postgres server.crt
+    openssl x509 -noout -text -in server.crt | grep -q rsaEncryption' || { ko "$t" "could not write the RSA server certificate"; teardown_scope "$scope"; return; }
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not boot on the RSA server certificate"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  if ! assert_eq "$(ha_ssl_ca_fingerprint "$n")" "$fp" "re-issuing for the key must keep the CA"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  if ! assert_eq "$(ha_ssl_key_sig "$n" "$HA_SSL_CERTS_DIR/server.crt")" "secp384r1 sha384WithRSAEncryption" "an RSA server key must be re-issued as P-384"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  # The log line carries ANSI colour codes around the field name.
+  if ! docker logs "$n" 2>&1 | tr -d '\033' | sed 's/\[[0-9;]*m//g' | grep 'reason="key".*SSL server certificate issued\|SSL server certificate issued.*reason="key"' >/dev/null; then
+    ko "$t" "the renewal was not reported with reason key"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  out=$(ha_ssl_verify_full "$proxy_name" "$ca")
+  if ! assert_eq "$out" "t" "verify-full with the RSA CA a client already holds"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
 
   ok "$t"
   teardown_scope "$scope"

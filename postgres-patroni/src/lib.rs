@@ -23,8 +23,8 @@ pub use paths::{initdb_started_marker, pgdata, ssl_dir, volume_root, EXPECTED_VO
 
 // Re-export SSL utilities
 pub use ssl::{
-    cert_expires_within, choose_ssl_groups, is_valid_x509v3_cert, ssl_groups_from_env,
-    DEFAULT_SSL_GROUPS,
+    cert_expires_within, cert_key_is_p384, choose_ssl_groups, is_valid_x509v3_cert,
+    ssl_groups_from_env, DEFAULT_SSL_GROUPS,
 };
 
 // Re-export common utilities

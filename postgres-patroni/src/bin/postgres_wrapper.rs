@@ -11,9 +11,9 @@ use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::Pid;
 use postgres_patroni::pgbackrest::read_wal_level;
 use postgres_patroni::{
-    cert_expires_within, ensure_image_preload_libraries, initdb_started_marker, is_patroni_enabled,
-    is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir, standalone_pitr,
-    sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
+    cert_expires_within, cert_key_is_p384, ensure_image_preload_libraries, initdb_started_marker,
+    is_patroni_enabled, is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir,
+    standalone_pitr, sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
 };
 use std::env;
 use std::io::Write;
@@ -53,6 +53,7 @@ async fn run_init_ssl(certs_only: bool) -> Result<()> {
 /// can tell without init-ssl.sh: the label for the renewal telemetry event.
 /// init-ssl.sh also re-issues when the certificate does not name the
 /// hostnames this member is reached by, which is the remaining case.
+/// "key" is a certificate from an earlier image, with an RSA key.
 fn ssl_renewal_reason(server_crt: &str) -> &'static str {
     if !Path::new(server_crt).exists() {
         return "missing";
@@ -66,6 +67,7 @@ fn ssl_renewal_reason(server_crt: &str) -> &'static str {
         }
     }
     match cert_expires_within(server_crt, 2592000) {
+        Ok(false) if !cert_key_is_p384(server_crt).unwrap_or(false) => "key",
         Ok(false) => "names",
         Ok(true) => "expiring",
         Err(e) => {
