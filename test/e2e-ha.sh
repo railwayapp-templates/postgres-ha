@@ -8302,6 +8302,17 @@ t_ha_ssl_hybrid_key_exchange() {
     assert_eq "$out" "secp384r1" "a default client must get P-384" || { give_up ""; return; }
     out=$(ha_ssl_group "$n" -groups X25519:prime256v1)
     assert_eq "$out" "refused" "a client without P-384 is refused, which is why this is opt-in" || { give_up ""; return; }
+    # ssl_ecdh_curve takes an elliptic curve by its OpenSSL short name, and
+    # Postgres refuses to start on anything else. A TLS group that is not
+    # one, or another spelling of one, is dropped with a warning.
+    local bad
+    for bad in X25519 X25519MLKEM768 P-384; do
+      boot -e "SSL_GROUPS=$bad" || { give_up "SSL_GROUPS=$bad stopped the member"; return; }
+      out=$(docker exec "$n" sh -c 'grep -c ssl_ecdh_curve /etc/patroni/patroni.yml' | tr -d ' ')
+      assert_eq "$out" "0" "SSL_GROUPS=$bad must not reach patroni.yml" || { give_up ""; return; }
+      out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_ecdh_curve")
+      assert_eq "$out" "prime256v1" "SSL_GROUPS=$bad must leave ssl_ecdh_curve alone" || { give_up ""; return; }
+    done
     ok "$t"; teardown_scope "$scope"; docker volume rm "$vol" >/dev/null 2>&1 || true
     return
   fi

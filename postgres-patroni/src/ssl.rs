@@ -142,15 +142,16 @@ pub const DEFAULT_SSL_GROUPS: &str =
 ///   default is rendered only when DCS has no `ssl_groups`. An operator's
 ///   `patronictl edit-config -p ssl_groups=...` keeps applying. When etcd did
 ///   not answer, nothing is rendered either: DCS may hold a list.
-/// - `accepts`: Postgres refuses to START on a value its OpenSSL rejects, so
-///   a value is only used after OpenSSL accepted it. A rejected `SSL_GROUPS`
-///   is ignored (a bad value must never stop the database);
-///   a rejected default means this OpenSSL lacks the hybrid groups.
+/// - `accepts(parameter, value)`: Postgres refuses to START on a value it
+///   cannot use for the parameter, so a value is only used after this said
+///   yes (see `openssl_accepts`). A rejected `SSL_GROUPS` is ignored (a bad
+///   value must never stop the database); a rejected default means this
+///   OpenSSL lacks the hybrid groups.
 pub fn choose_ssl_groups(
     image_major: Option<&str>,
     requested: Option<&str>,
     dcs: &DcsPreload,
-    accepts: impl Fn(&str) -> bool,
+    accepts: impl Fn(&str, &str) -> bool,
 ) -> Option<(&'static str, String)> {
     let major: u32 = image_major?.trim().parse().ok()?;
     let requested = requested.map(str::trim).filter(|s| !s.is_empty());
@@ -164,17 +165,17 @@ pub fn choose_ssl_groups(
             );
             return None;
         }
-        if accepts(curve) {
+        if accepts("ssl_ecdh_curve", curve) {
             return Some(("ssl_ecdh_curve", curve.to_string()));
         }
         tracing::warn!(
             ssl_groups = %curve,
-            "ignoring SSL_GROUPS: this OpenSSL does not accept it as a curve"
+            "ignoring SSL_GROUPS: not an elliptic curve this PostgreSQL can take as ssl_ecdh_curve, such as secp384r1"
         );
         return None;
     }
     if let Some(requested) = requested {
-        if accepts(requested) {
+        if accepts("ssl_groups", requested) {
             return Some(("ssl_groups", requested.to_string()));
         }
         tracing::warn!(
@@ -196,9 +197,8 @@ pub fn choose_ssl_groups(
             );
             None
         }
-        DcsPreload::Set(None) | DcsPreload::NoConfig => {
-            accepts(DEFAULT_SSL_GROUPS).then(|| ("ssl_groups", DEFAULT_SSL_GROUPS.to_string()))
-        }
+        DcsPreload::Set(None) | DcsPreload::NoConfig => accepts("ssl_groups", DEFAULT_SSL_GROUPS)
+            .then(|| ("ssl_groups", DEFAULT_SSL_GROUPS.to_string())),
     }
 }
 
@@ -241,17 +241,43 @@ pub fn openssl_accepts_groups(list: &str) -> bool {
     }
 }
 
+/// Whether `name` is on `openssl ecparam -list_curves`, by its exact name.
+fn ec_curve_listed(list_curves: &str, name: &str) -> bool {
+    list_curves
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(curve, _)| curve.trim() == name)
+}
+
+/// Whether Postgres on this image starts with `value` for `parameter`.
+///
+/// `ssl_groups` (PostgreSQL 18+) takes what OpenSSL takes as a group list.
+/// `ssl_ecdh_curve` (17 and older) is narrower: Postgres looks the name up as
+/// an OpenSSL object short name and builds an EC key from it, and refuses to
+/// start otherwise. A TLS group that is not an elliptic curve (`X25519`,
+/// `X25519MLKEM768`, `ffdhe2048`) fails there, and so does another spelling
+/// of one (`P-384`, `SECP384R1`), although `s_client -groups` takes them all.
+/// `openssl ecparam -list_curves` prints exactly the names that pass.
+pub fn openssl_accepts(parameter: &str, value: &str) -> bool {
+    if !openssl_accepts_groups(value) {
+        return false;
+    }
+    if parameter != "ssl_ecdh_curve" {
+        return true;
+    }
+    std::process::Command::new("openssl")
+        .args(["ecparam", "-list_curves"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| ec_curve_listed(&String::from_utf8_lossy(&out.stdout), value))
+}
+
 /// The key exchange setting for this member, from the image's major,
 /// `SSL_GROUPS` and what DCS holds for `ssl_groups`.
 pub fn ssl_groups_from_env(dcs: &DcsPreload) -> Option<(&'static str, String)> {
     let major = crate::major_upgrade::image_major();
     let requested = std::env::var("SSL_GROUPS").ok();
-    choose_ssl_groups(
-        major.as_deref(),
-        requested.as_deref(),
-        dcs,
-        openssl_accepts_groups,
-    )
+    choose_ssl_groups(major.as_deref(), requested.as_deref(), dcs, openssl_accepts)
 }
 
 #[cfg(test)]
@@ -266,7 +292,7 @@ mod tests {
 
     #[test]
     fn hybrid_key_exchange_is_offered_first_from_postgres_18() {
-        let all = |_: &str| true;
+        let all = |_: &str, _: &str| true;
         assert_eq!(
             choose_ssl_groups(Some("18"), None, NO_DCS, all),
             groups(DEFAULT_SSL_GROUPS)
@@ -283,7 +309,7 @@ mod tests {
 
     #[test]
     fn older_majors_keep_their_curve_unless_ssl_groups_names_one() {
-        let all = |_: &str| true;
+        let all = |_: &str, _: &str| true;
         assert_eq!(choose_ssl_groups(Some("17"), None, NO_DCS, all), None);
         assert_eq!(
             choose_ssl_groups(Some("17"), Some(" secp384r1 "), NO_DCS, all),
@@ -298,7 +324,7 @@ mod tests {
             choose_ssl_groups(Some("16"), Some("X25519:prime256v1"), NO_DCS, all),
             None
         );
-        let none = |_: &str| false;
+        let none = |_: &str, _: &str| false;
         assert_eq!(
             choose_ssl_groups(Some("17"), Some("secp384r1"), NO_DCS, none),
             None
@@ -309,7 +335,7 @@ mod tests {
 
     #[test]
     fn ssl_groups_variable_replaces_the_list_when_openssl_accepts_it() {
-        let all = |_: &str| true;
+        let all = |_: &str, _: &str| true;
         assert_eq!(
             choose_ssl_groups(Some("18"), Some(" X25519:prime256v1 "), NO_DCS, all),
             groups("X25519:prime256v1")
@@ -319,12 +345,12 @@ mod tests {
     #[test]
     fn a_list_openssl_rejects_never_reaches_postgres() {
         // Postgres refuses to start on such a list.
-        let only_default = |l: &str| l == DEFAULT_SSL_GROUPS;
+        let only_default = |_: &str, l: &str| l == DEFAULT_SSL_GROUPS;
         assert_eq!(
             choose_ssl_groups(Some("18"), Some("NOPE768:X25519"), NO_DCS, only_default),
             groups(DEFAULT_SSL_GROUPS)
         );
-        let none = |_: &str| false;
+        let none = |_: &str, _: &str| false;
         assert_eq!(choose_ssl_groups(Some("18"), None, NO_DCS, none), None);
         assert_eq!(
             choose_ssl_groups(Some("18"), Some("X25519"), NO_DCS, none),
@@ -342,7 +368,7 @@ mod tests {
     fn a_list_in_dcs_is_left_to_dcs() {
         // A local parameter wins over DCS in Patroni: rendering the default
         // would silently override the operator's edit-config.
-        let all = |_: &str| true;
+        let all = |_: &str, _: &str| true;
         let dcs = DcsPreload::Set(Some("prime256v1".into()));
         assert_eq!(choose_ssl_groups(Some("18"), None, &dcs, all), None);
         // SSL_GROUPS on the member still wins, as documented.
@@ -351,7 +377,7 @@ mod tests {
             groups("X25519")
         );
         // A rejected SSL_GROUPS falls back to DCS, not to the image default.
-        let only_default = |l: &str| l == DEFAULT_SSL_GROUPS;
+        let only_default = |_: &str, l: &str| l == DEFAULT_SSL_GROUPS;
         assert_eq!(
             choose_ssl_groups(Some("18"), Some("NOPE768"), &dcs, only_default),
             None
@@ -379,6 +405,46 @@ mod tests {
             "**-X25519",
         ] {
             assert!(!openssl_accepts_groups(list), "{list}");
+        }
+    }
+    #[test]
+    fn an_older_major_only_takes_a_curve_postgres_can_build_a_key_from() {
+        // What the image's OpenSSL knows as a TLS group, but not as a curve.
+        let groups_only = |parameter: &str, _: &str| parameter == "ssl_groups";
+        for name in ["X25519", "X25519MLKEM768", "P-384"] {
+            assert_eq!(
+                choose_ssl_groups(Some("17"), Some(name), NO_DCS, groups_only),
+                None,
+                "{name}"
+            );
+        }
+        // The same names are fine in a PostgreSQL 18 list.
+        assert_eq!(
+            choose_ssl_groups(Some("18"), Some("X25519"), NO_DCS, groups_only),
+            groups("X25519")
+        );
+    }
+
+    #[test]
+    fn curves_are_matched_by_their_exact_openssl_name() {
+        // `openssl ecparam -list_curves`, with a wrapped description.
+        let list = concat!(
+            "  secp384r1 : NIST/SECG curve over a 384 bit prime field\n",
+            "  prime256v1: X9.62/SECG curve over a 256 bit prime field\n",
+            "  Oakley-EC2N-3: \n",
+            "\tIPSec/IKE/Oakley curve #3 over a 155 bit binary field.\n",
+        );
+        assert!(ec_curve_listed(list, "secp384r1"));
+        assert!(ec_curve_listed(list, "prime256v1"));
+        for name in [
+            "X25519",
+            "X25519MLKEM768",
+            "P-384",
+            "SECP384R1",
+            "secp384",
+            "",
+        ] {
+            assert!(!ec_curve_listed(list, name), "{name}");
         }
     }
     use openssl::asn1::Asn1Time;
