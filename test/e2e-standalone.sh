@@ -6306,28 +6306,6 @@ PENDING_TESTS=(
   t_upgrade_archive_reanchors_to_new_cluster_path
   t_reanchor_stale_marker_after_upgrade
   t_reanchor_backfills_missing_anchor
-  # Restore into an empty volume and PITR replay (WAL_RECOVER_FROM_*, POSTGRES_RECOVERY_TARGET_*): not implemented in standalone.
-  t_ssl_restored_database_names_public_proxy
-  t_pitr_happy_path
-  t_pitr_sentinel_blocks_retrigger
-  t_empty_volume_restore_refuses_when_no_backup
-  t_recovery_target_apostrophe_escaped
-  t_pitr_retry_after_failed_staging
-  t_watcher_gap_recovery_full
-  t_dual_repo_archives_to_own_bucket
-  t_empty_volume_restore_from_s3
-  t_watcher_gap_recovery_lsn_lag_path
-  t_pitr_target_before_retention_window_refuses
-  t_empty_volume_restore_refuses_on_bad_creds
-  t_restore_change_target_after_promote_noop
-  t_restore_then_wipe_volume_redoes_restore
-  t_restored_service_can_enable_archive_after_promote
-  t_restored_marker_persists_across_restarts
-  t_recovery_conf_persists_across_restart_mid_replay
-  t_pitr_target_xid_routes_xid_through_stack
-  t_pitr_missing_wal_segment_fatals
-  t_chain_restore_r1_to_r2
-  t_watcher_restores_missing_info_copy
 )
 
 # Every pending name must be a real test, so a rename cannot hide one.

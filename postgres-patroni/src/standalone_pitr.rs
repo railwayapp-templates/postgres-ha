@@ -33,8 +33,6 @@ use crate::wal_archive::{
 };
 use crate::{pgbackrest::derive_pgbackrest_repo_path, Telemetry, TelemetryEvent};
 use std::env;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -184,58 +182,75 @@ fn report(telemetry: &Telemetry, error: String) {
     });
 }
 
-/// Hand a file the supervisor (root) wrote to the `postgres` user, which is
-/// who runs `archive_command`, the sidecar, and the server that reads
-/// conf.d. No-op when not root or the file is absent.
-fn chown_to_postgres(path: &str) {
-    if !nix::unistd::geteuid().is_root() || !Path::new(path).exists() {
-        return;
-    }
-    let user = match nix::unistd::User::from_name("postgres") {
-        Ok(Some(u)) => u,
-        _ => {
-            warn!(
-                path,
-                "standalone PITR: no postgres user to hand the file to"
-            );
+/// File helpers shared with standalone_restore: everything the supervisor
+/// (root) writes into PGDATA or /etc/pgbackrest ends up owned by postgres,
+/// which runs the server, archive_command and the sidecar.
+pub mod files {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use tracing::{info, warn};
+
+    /// Hand a file the supervisor (root) wrote to the `postgres` user, which is
+    /// who runs `archive_command`, the sidecar, and the server that reads
+    /// conf.d. No-op when not root or the file is absent.
+    pub fn chown_to_postgres(path: &str) {
+        if !nix::unistd::geteuid().is_root() || !Path::new(path).exists() {
             return;
         }
-    };
-    if let Err(e) = std::os::unix::fs::chown(path, Some(user.uid.as_raw()), Some(user.gid.as_raw()))
-    {
-        warn!(path, error = %e, "standalone PITR: chown to postgres failed");
+        let user = match nix::unistd::User::from_name("postgres") {
+            Ok(Some(u)) => u,
+            _ => {
+                warn!(
+                    path,
+                    "standalone PITR: no postgres user to hand the file to"
+                );
+                return;
+            }
+        };
+        if let Err(e) =
+            std::os::unix::fs::chown(path, Some(user.uid.as_raw()), Some(user.gid.as_raw()))
+        {
+            warn!(path, error = %e, "standalone PITR: chown to postgres failed");
+        }
     }
-}
 
-fn mkdir_for_postgres(path: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750))?;
-    chown_to_postgres(path);
-    Ok(())
-}
-
-/// Write `contents` to `path` through a temporary file and a rename, fsynced:
-/// a snapshot of the volume must see the old file or the new one.
-fn write_for_postgres(path: &str, contents: &str, mode: u32) -> std::io::Result<()> {
-    let tmp = format!("{path}.tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
+    pub fn mkdir_for_postgres(path: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750))?;
+        chown_to_postgres(path);
+        Ok(())
     }
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    chown_to_postgres(&tmp);
-    std::fs::rename(&tmp, path)
-}
 
-/// Switch archiving on in the data directory: `include_dir = 'conf.d'` in
-/// postgresql.conf (appended once, fsynced), the settings file, and the
-/// spool directory.
-pub fn write_archive_conf(pgdata: &str) -> std::io::Result<()> {
-    let conf_path = format!("{pgdata}/postgresql.conf");
-    let conf = std::fs::read_to_string(&conf_path)?;
-    if !includes_conf_d(&conf) {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&conf_path)?;
+    /// Write `contents` to `path` through a temporary file and a rename, fsynced:
+    /// a snapshot of the volume must see the old file or the new one.
+    pub fn write_for_postgres(path: &str, contents: &str, mode: u32) -> std::io::Result<()> {
+        let tmp = format!("{path}.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(contents.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        chown_to_postgres(&tmp);
+        std::fs::rename(&tmp, path)
+    }
+
+    /// `chown postgres` + `chmod mode` on a directory that exists.
+    pub fn own_dir(path: &str, mode: u32) -> std::io::Result<()> {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        chown_to_postgres(path);
+        Ok(())
+    }
+
+    /// Append `include_dir = 'conf.d'` to postgresql.conf unless it is
+    /// already there; fsynced.
+    pub fn ensure_include_conf_d(conf_path: &str) -> std::io::Result<()> {
+        let conf = std::fs::read_to_string(conf_path)?;
+        if super::includes_conf_d(&conf) {
+            return Ok(());
+        }
+        let mut f = std::fs::OpenOptions::new().append(true).open(conf_path)?;
         let sep = if conf.is_empty() || conf.ends_with('\n') {
             ""
         } else {
@@ -244,7 +259,16 @@ pub fn write_archive_conf(pgdata: &str) -> std::io::Result<()> {
         f.write_all(format!("{sep}include_dir = 'conf.d'\n").as_bytes())?;
         f.sync_all()?;
         info!("pgbackrest: enabled include_dir 'conf.d' in postgresql.conf");
+        Ok(())
     }
+}
+use files::{chown_to_postgres, mkdir_for_postgres, write_for_postgres};
+
+/// Switch archiving on in the data directory: `include_dir = 'conf.d'` in
+/// postgresql.conf (appended once, fsynced), the settings file, and the
+/// spool directory.
+pub fn write_archive_conf(pgdata: &str) -> std::io::Result<()> {
+    files::ensure_include_conf_d(&format!("{pgdata}/postgresql.conf"))?;
     mkdir_for_postgres(&format!("{pgdata}/conf.d"))?;
     let timeout = archive_timeout_setting(env::var("POSTGRES_ARCHIVE_TIMEOUT").ok().as_deref());
     write_for_postgres(
