@@ -730,12 +730,14 @@ PRE
 # (backup_type=...) and styles the field with ANSI escapes by default,
 # so naive `grep "field=value.*message"` loses the line. Strip ANSI
 # first, then match the two substrings independently.
+# Both watchers: this image's in Patroni mode ("backup completed
+# backup_type=full") and postgres-ssl's in standalone mode ("backup
+# --type=full completed").
 count_watcher_backup_logs() {
   local container="$1" want_type="$2"
   docker logs "$container" 2>&1 \
     | _strip_ansi \
-    | grep "pgbackrest-watcher: backup completed" \
-    | grep -cE "backup_type=\"?${want_type}\"?" \
+    | grep -cE "pgbackrest-watcher: backup (completed.*backup_type=\"?${want_type}\"?|--type=${want_type} completed)" \
     || true
 }
 
@@ -7142,11 +7144,12 @@ _boot_standalone_on_volume() {
   return 1
 }
 
-# A standalone service on this image IS postgres-ssl: on a volume Patroni
-# never managed, postgres-wrapper hands the whole boot to postgres-ssl's own
-# entrypoint, copied into the image unchanged. So a database created and run
-# by postgres-ssl moves onto this image and back without noticing, and
-# everything postgres-ssl's suite proves of its wrapper holds here.
+# A standalone service on this image IS postgres-ssl: the image is built
+# FROM postgres-ssl, and whenever PATRONI_ENABLED is not "true"
+# postgres-wrapper hands the whole boot to that image's own entrypoint. So a
+# database created and run by postgres-ssl moves onto this image and back
+# without noticing, and everything postgres-ssl's suite proves of its
+# wrapper holds here.
 t_standalone_is_postgres_ssl() {
   local t=t_standalone_is_postgres_ssl
   local ssl_image="ghcr.io/railwayapp-templates/postgres-ssl:${PG_VERSION}"
@@ -7190,8 +7193,10 @@ t_standalone_is_postgres_ssl() {
   local dispatch='cd /tmp && mkdir -p d && cd d && { [ -z "$TOUCH" ] || touch patroni.dynamic.json; } && PGDATA=/tmp/d sh -x /usr/local/bin/pgbackrest-archive-push-wrapper.sh x 2>&1 | grep -m1 "exec /usr/local/lib/"'
   out=$(docker run --rm --entrypoint sh "$IMAGE" -c "$dispatch")
   assert_contains "$out" "/usr/local/lib/postgres-ssl/" "standalone on a never-HA volume archives with postgres-ssl's wrapper" || { give_up ""; return; }
+  # PATRONI_ENABLED alone decides: a volume a cluster left behind is
+  # standalone like any other.
   out=$(docker run --rm --entrypoint sh -e TOUCH=1 "$IMAGE" -c "$dispatch")
-  assert_contains "$out" "/usr/local/lib/postgres-ha/" "a volume Patroni managed archives with this image's wrapper" || { give_up ""; return; }
+  assert_contains "$out" "/usr/local/lib/postgres-ssl/" "standalone on a volume Patroni managed archives with postgres-ssl's wrapper too" || { give_up ""; return; }
   out=$(docker run --rm --entrypoint sh -e PATRONI_ENABLED=true "$IMAGE" -c "$dispatch")
   assert_contains "$out" "/usr/local/lib/postgres-ha/" "Patroni mode archives with this image's wrapper" || { give_up ""; return; }
 
@@ -7510,8 +7515,11 @@ t_standalone_revert_resumes_archiving_and_backups() {
     fail_dump "$t" "$sa"
     docker rm -f "$sa" >/dev/null 2>&1; teardown_scope "$scope"; return
   fi
-  if ! logs_contain "$sa" "standalone PITR sidecar started"; then
-    ko "$t" "the standalone PITR sidecar never started"
+  # Standalone is postgres-ssl's entrypoint, on a reverted volume too, and
+  # the backup watcher is that image's.
+  if ! logs_contain "$sa" "Standalone mode: running postgres-ssl's entrypoint" \
+    || ! logs_contain "$sa" "pgbackrest-watcher: starting"; then
+    ko "$t" "the reverted leader did not boot postgres-ssl's entrypoint and its backup watcher"
     fail_dump "$t" "$sa"
     docker rm -f "$sa" >/dev/null 2>&1; teardown_scope "$scope"; return
   fi
@@ -7701,24 +7709,6 @@ t_ha_half_stanza_preserves_path_across_failover() {
 }
 t_standalone_half_stanza_takes_new_full() {
   run_half_stanza_recovery_case backup.info standalone "${FUNCNAME[0]}"
-}
-
-t_standalone_invalid_repo_marker_is_rederived() {
-  local t="${FUNCNAME[0]}" name="t-invalid-marker-${PG_VERSION}" vol="t-invalid-marker-${PG_VERSION}-vol"
-  reset_bucket
-  docker volume create --label "$HA_LABEL" "$vol" >/dev/null
-  _boot_standalone_archiving "$name" "$vol" || { ko "$t" 'initial boot'; return; }
-  wait_for_full_in_current_repo "$name" 180 || { ko "$t" 'initial full'; return; }
-  docker stop -t 30 "$name" >/dev/null
-  docker run --rm -v "$vol:/v" --entrypoint sh "$IMAGE" -c "printf 'C:/invalid\n' > /v/pgdata/.pgbackrest_repo_path"
-  _boot_standalone_archiving "$name" "$vol" -e WAL_ARCHIVE_PATH=/repaired || { ko "$t" 'repaired boot'; return; }
-  local path
-  path=$(docker exec "$name" cat /var/lib/postgresql/data/pgdata/.pgbackrest_repo_path)
-  case "$path" in /repaired/cluster-*) ;; *) ko "$t" "unrepaired marker: $path"; return ;; esac
-  wait_for_stanza_create "$name" 90 && wait_for_full_in_current_repo "$name" 180 || { ko "$t" 'no full under repaired path'; return; }
-  docker rm -f "$name" >/dev/null
-  docker volume rm "$vol" >/dev/null
-  ok "$t"
 }
 
 # ============================================================================
@@ -8522,7 +8512,6 @@ ALL_TESTS=(
   t_ha_ssl_hybrid_key_exchange
   t_ha_half_stanza_preserves_path_across_failover
   t_standalone_half_stanza_takes_new_full
-  t_standalone_invalid_repo_marker_is_rederived
   # ----- translated from postgres-ssl/test/e2e.sh -----
   t_vanilla_boot
   t_archiving_boot

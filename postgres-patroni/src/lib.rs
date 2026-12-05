@@ -14,7 +14,6 @@ mod paths;
 pub mod patroni;
 pub mod pgbackrest;
 mod ssl;
-pub mod standalone_pitr;
 pub mod volume_lock;
 pub mod wal_archive;
 

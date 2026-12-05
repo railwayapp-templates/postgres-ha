@@ -480,8 +480,9 @@ Control-plane credentials (see [Control-plane authentication](#control-plane-aut
 
 Besides Postgres's contrib modules, the image ships pgvector, PostGIS and
 pgaudit (PGDG's `postgresql-<major>-pgvector`, `postgresql-<major>-postgis-3`
-and `postgresql-<major>-pgaudit`), the same set as the standalone postgres-ssl
-image. Each is a `CREATE EXTENSION` away on the primary (`vector`, `postgis`,
+and `postgresql-<major>-pgaudit`). They are the standalone postgres-ssl
+image's own packages: this image is built FROM it and installs none of
+them itself, so the two can never carry different builds. Each is a `CREATE EXTENSION` away on the primary (`vector`, `postgis`,
 `pgaudit`), from psql or the dashboard's Extensions card. Replicas need no
 step: the catalog replicates and every member's image carries the library.
 
@@ -642,38 +643,35 @@ patronictl -c /etc/patroni/patroni.yml switchover
 
 ## Standalone mode
 
-With `PATRONI_ENABLED` unset (or anything but `true`) the image runs one
-plain PostgreSQL server, and on a volume Patroni never managed it runs it as
-the standalone image does, literally: the build copies
-[postgres-ssl](https://github.com/railwayapp-templates/postgres-ssl)'s
-entrypoint stack out of that image unchanged (`wrapper.sh`, the backup
-watcher, the archive wrapper, `init-ssl.sh`, the pgBackRest init script), and
-`postgres-wrapper` execs `tini -g -- wrapper.sh` with the container's
-arguments. There is one implementation of standalone Postgres, and it lives
-in postgres-ssl:
+This image is built FROM
+[postgres-ssl](https://github.com/railwayapp-templates/postgres-ssl) at the
+same tag: it is Railway's standalone Postgres image plus Patroni. One
+variable selects the mode. With `PATRONI_ENABLED=true` it runs Patroni;
+with anything else `postgres-wrapper` execs postgres-ssl's own entrypoint
+(`tini -g -- wrapper.sh`) with the container's arguments, and the container
+is postgres-ssl. There is one implementation of standalone Postgres, and it
+lives in that repository:
 
-- A database created by `postgres-ssl:<major>` boots on
-  `postgres-patroni:<major>` with the same variables, and back.
+- A database created by `postgres-ssl:<tag>` boots on
+  `postgres-patroni:<tag>` with the same variables, and back.
 - Point-in-time recovery (archive, backups, restore into an empty volume,
   replay to a target), the major-upgrade guards and the work after an
   upgrade, collation repair, the volume locks and `LOG_TO_STDOUT` are that
   image's behaviour, documented in its README.
-- A change to that stack reaches this image at its next build: the build's
-  content gate hashes the copied files.
+- A change to postgres-ssl reaches this image at its next build: the
+  build's content gate keys on the base image's digest.
 
 `archive_command` names `/usr/local/bin/pgbackrest-archive-push-wrapper.sh`
-in both stacks, and the path is persisted on volumes and in cluster
-configuration, so that path dispatches: this image's wrapper in Patroni mode
-and on a volume Patroni has managed, postgres-ssl's otherwise.
-
-A volume Patroni HAS managed (`patroni.dynamic.json` in PGDATA) keeps this
-image's own standalone branch, described next.
+in both modes, and the path is persisted on volumes and in cluster
+configuration, so that path dispatches on `PATRONI_ENABLED`: this image's
+wrapper in Patroni mode, postgres-ssl's otherwise.
 
 ## Reverting to standalone
 
 Unsetting `PATRONI_ENABLED` (what a Railway revert does) boots the same data
-directory as plain PostgreSQL. Two things Patroni owned need attention, and
-the wrapper handles both:
+directory in standalone mode, that is, under postgres-ssl's entrypoint.
+`postgres-wrapper` first clears what the cluster left on the volume and
+postgres-ssl has no reason to know about:
 
 - **`standby.signal`** — a reverted replica would otherwise start read-only,
   waiting for a primary that no longer exists. The wrapper removes it and the

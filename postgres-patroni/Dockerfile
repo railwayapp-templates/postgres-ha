@@ -18,14 +18,13 @@ ARG POSTGRES_VERSION=18
 # apt package names (postgresql-<major>-pgvector) are per-major only.
 ARG POSTGRES_IMAGE_TAG=${POSTGRES_VERSION}
 
-# The standalone Postgres image this one must behave exactly like when
-# PATRONI_ENABLED is not "true". Its entrypoint stack is copied in below and
-# run as-is (see "Standalone mode"), so standalone here IS postgres-ssl, not
-# a second implementation of it. The major tag on purpose: the stack is the
-# same files for every minor of a major, the major tag always exists and
-# always carries the newest of them. Override to test against a local
-# postgres-ssl build.
-ARG POSTGRES_SSL_IMAGE=ghcr.io/railwayapp-templates/postgres-ssl:${POSTGRES_VERSION}
+# The image this one is built FROM: Railway's standalone Postgres image, at
+# the same tag (this repo publishes exactly the tags postgres-ssl does). This
+# image is postgres-ssl plus Patroni, and `PATRONI_ENABLED=true` is the one
+# thing that turns the Patroni half on: without it the container runs
+# postgres-ssl's own entrypoint and is that image, byte for byte. Override to
+# build on a local postgres-ssl.
+ARG POSTGRES_SSL_IMAGE=ghcr.io/railwayapp-templates/postgres-ssl:${POSTGRES_IMAGE_TAG}
 
 # ============================================================
 # Rust builder stage: Compile all Rust binaries (local builds)
@@ -58,91 +57,27 @@ COPY --from=rust-builder-local-output / /
 # ============================================================
 # Final stage: PostgreSQL with Patroni HA
 # ============================================================
-FROM ${POSTGRES_SSL_IMAGE} AS postgres-ssl
-
-FROM postgres:${POSTGRES_IMAGE_TAG} AS ha
+FROM ${POSTGRES_SSL_IMAGE} AS ha
 
 ARG PATRONI_VERSION=4.1.3
-
-# Extension packages are pinned AT THE MINOR (mirrors postgres-ssl): the
-# volume keeps each extension's SQL catalog at install-time version while
-# the image carries the .so, and these tags rebuild daily (APT_REFRESH
-# below) - an unpinned package would let pgdg move the binaries a whole
-# minor (where catalog/.so compatibility actually breaks) under every
-# existing catalog overnight, with no gate anywhere. PATCH releases and
-# Debian packaging revisions float freely: they are the bugfix/CVE stream
-# and upstream keeps them catalog-compatible (verified empirically
-# 0.8.4->0.8.6). A MINOR bump is the deliberate act: the scheduled bump
-# workflow opens a one-line PR moving this ARG, gated by the extension
-# compat matrix (old catalogs under the candidate .so). If pgdg ever
-# prunes the whole minor from the pool, the daily rebuild fails loudly -
-# a human decides, never a nightly accident.
-ARG PGVECTOR_PKG_VERSION=0.8.*
-# PostGIS is pinned at its minor the same way (this image has no Postgres 13,
-# so every major takes 3.7). Its build is picked by postgis-newest-loadable.sh,
-# which checks that the library loads on the held minor (copy of postgres-ssl's).
-ARG POSTGIS_PKG_VERSION=3.7.*
-# pgaudit is deliberately NOT version-pinned (mirrors postgres-ssl). Upstream
-# keeps one release branch per Postgres major (1.5 for 13, 1.6 for 14, 1.7
-# for 15, 16.x for 16, 17.x for 17, ...) and pgdg's postgresql-<major>-pgaudit
-# package only ever carries that major's branch, so the package name already
-# fixes the line a tag can move along — there is no minor for the nightly
-# rebuild to drift across. Within a branch, patch releases ship empty catalog
-# upgrade scripts (1.7->1.7.1, 16.0->16.1 are both bare \echo guards), so a
-# refreshed .so under an older catalog is the same bugfix stream the pgvector
-# wildcard admits. The image preloads it next to pg_stat_statements (each
-# member's own patroni.yml, patroni/preload.rs, never DCS; init-ssl.sh +
-# postgres-wrapper in standalone mode): pgaudit
-# refuses to load any other way, and preloaded with pgaudit.log unset it is
-# inert, so CREATE EXTENSION pgaudit simply works (see README "Extensions").
-
-ARG POSTGRES_VERSION
-# CI passes its content key here (see the build workflow's content gate):
-# the value only changes when the repo code, the upstream base, or Debian's
-# pending-security-fix set moved, so this layer re-runs exactly when there is
-# something to pick up — and stays byte-cached (stable digest) otherwise.
-# Upstream never re-mints a superseded patch tag, so the apt-get upgrade
-# below is the only way OS security updates reach a pinned old minor.
+# Bumps the cache key so the layer below re-runs on every build that passes
+# the content gate.
 ARG APT_REFRESH=none
-# apt-mark hold: the OS upgrade must never touch the packages that define
-# the bundled Postgres minor — PGDG's repo always carries the major's NEWEST
-# minor, so an unheld `apt-get upgrade` silently turns a pinned :16.12 image
-# into one that bundles 16.14, poisoning the tag's contract. Everything else
-# (glibc, openssl, libpq, ...) upgrades freely.
-# newest_installable: when PGDG rebuilds an extension against a new Postgres
-# minor, the rebuilt package depends on that minor and the previous build
-# stays in the pool. Each extension is installed at the newest build whose
-# dependencies the held minor satisfies: the latest one on the major's newest
-# minor, the build made for it on a pinned older minor.
-COPY --chmod=755 postgres-patroni/postgis-newest-loadable.sh /usr/local/bin/postgis-newest-loadable.sh
+
+# Everything standalone Postgres needs is already here, installed by
+# postgres-ssl's own build: the server, pgvector, PostGIS and pgaudit (each
+# picked and pinned the way that build does it), pgBackRest, openssl, sudo,
+# tini, jq. This layer adds only what Patroni needs and upgrades nothing: an
+# `apt-get upgrade` here would move the extensions past the builds
+# postgres-ssl chose for this server minor, and the two images would stop
+# being the same Postgres. OS fixes arrive through the base image, whose
+# digest the content gate keys on.
 RUN echo "refresh key: ${APT_REFRESH}" \
-    && apt-mark hold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \
-    && apt-get update && apt-get upgrade -y \
-    && newest_installable() { \
-         for v in $(apt-cache madison "$1" | awk -F'|' '{gsub(/ /, "", $2); if (!seen[$2]++) print $2}'); do \
-           case "$v" in $2) ;; *) continue ;; esac; \
-           if apt-get install -s --no-install-recommends "$1=$v" >/dev/null 2>&1; then echo "$1=$v"; return 0; fi; \
-         done; \
-         echo "no build of $1 matching '$2' installs against the held Postgres minor" >&2; return 1; \
-       } \
-    && PGVECTOR_PKG=$(newest_installable "postgresql-${POSTGRES_VERSION}-pgvector" "${PGVECTOR_PKG_VERSION}") \
-    && PGAUDIT_PKG=$(newest_installable "postgresql-${POSTGRES_VERSION}-pgaudit" "*") \
-    && echo "extensions: ${PGVECTOR_PKG} ${PGAUDIT_PKG}" \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
-    openssl \
-    sudo \
     python3 \
     python3-pip \
     curl \
-    pgbackrest \
-    ca-certificates \
-    jq \
-    tini \
-    "${PGVECTOR_PKG}" \
-    "${PGAUDIT_PKG}" \
-    && POSTGIS_VERSION="$(postgis-newest-loadable.sh "${POSTGRES_VERSION}" "${POSTGIS_PKG_VERSION}")" \
-    && echo "postgis: postgresql-${POSTGRES_VERSION}-postgis-3=${POSTGIS_VERSION}" \
-    && apt-mark unhold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
 # Allow postgres user to execute specific commands as root
@@ -162,17 +97,10 @@ RUN mkdir -p /home/postgres /var/run/postgresql /etc/patroni /etc/pgbackrest \
     && chown -R postgres:postgres /home/postgres /var/run/postgresql /etc/patroni /etc/pgbackrest
 
 # ----- Standalone mode ------------------------------------------------------
-# postgres-ssl's own entrypoint stack, byte for byte, at the paths it has in
-# that image. postgres-wrapper execs `tini -g -- wrapper.sh` for a standalone
-# service whose volume Patroni never managed, so every behaviour of the
-# standalone image (PITR archive, backups and restore, major-upgrade guards
-# and follow-up work, collation repair, locks, log routing) is that image's
-# code, and a volume moves between the two images without noticing.
-COPY --from=postgres-ssl /usr/local/bin/wrapper.sh /usr/local/bin/wrapper.sh
-COPY --from=postgres-ssl /usr/local/bin/pgbackrest-backup-watcher.sh /usr/local/bin/pgbackrest-backup-watcher.sh
-COPY --from=postgres-ssl /docker-entrypoint-initdb.d/init-ssl.sh /docker-entrypoint-initdb.d/init-ssl.sh
-COPY --from=postgres-ssl /docker-entrypoint-initdb.d/99-pgbackrest-init.sh /docker-entrypoint-initdb.d/99-pgbackrest-init.sh
-COPY --from=postgres-ssl /usr/local/bin/pgbackrest-archive-push-wrapper.sh /usr/local/lib/postgres-ssl/pgbackrest-archive-push-wrapper.sh
+# Nothing to add: postgres-ssl's entrypoint stack (wrapper.sh, the backup
+# watcher, init-ssl.sh and the pgBackRest init script in initdb.d) is in the
+# base image, untouched. postgres-wrapper execs `tini -g -- wrapper.sh`
+# whenever PATRONI_ENABLED is not "true".
 
 # ----- Patroni mode ---------------------------------------------------------
 # This image's own certificate script (SSL_DIR follows the mount path, and
@@ -182,9 +110,12 @@ COPY --chmod=755 postgres-patroni/init-ssl.sh /usr/local/lib/postgres-ha/init-ss
 # operator commands. Leave the packaged binary intact behind the launcher.
 # (A superset of postgres-ssl's launcher, so it serves both modes.)
 COPY --chmod=755 postgres-patroni/pgbackrest-env-wrapper.sh /usr/local/bin/pgbackrest
-# archive_command names one path in both images, and that path is persisted:
-# in postgres-ssl volumes ($PGDATA/conf.d) and in every cluster's Patroni
-# configuration. The two implementations differ, so the path is a dispatcher.
+# archive_command names one path in both modes, and that path is persisted:
+# in standalone volumes ($PGDATA/conf.d) and in every cluster's Patroni
+# configuration. The two wrappers differ, so the path is a dispatcher on
+# PATRONI_ENABLED; postgres-ssl's wrapper moves aside unchanged.
+RUN mkdir -p /usr/local/lib/postgres-ssl \
+    && mv /usr/local/bin/pgbackrest-archive-push-wrapper.sh /usr/local/lib/postgres-ssl/pgbackrest-archive-push-wrapper.sh
 COPY --chmod=755 postgres-patroni/pgbackrest-archive-push-wrapper.sh /usr/local/lib/postgres-ha/pgbackrest-archive-push-wrapper.sh
 COPY --chmod=755 postgres-patroni/pgbackrest-archive-push-dispatch.sh /usr/local/bin/pgbackrest-archive-push-wrapper.sh
 COPY --chmod=755 postgres-patroni/pgbackrest-archive-get-wrapper.sh /usr/local/bin/pgbackrest-archive-get-wrapper.sh

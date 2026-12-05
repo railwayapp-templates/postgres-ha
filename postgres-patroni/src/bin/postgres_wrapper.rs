@@ -6,57 +6,152 @@
 
 use anyhow::{anyhow, Context, Result};
 use common::{init_logging, ConfigExt, RailwayEnv, Telemetry, TelemetryEvent};
-use nix::sys::signal::{SigHandler, Signal};
-use nix::sys::wait::{waitpid, WaitStatus};
-use nix::unistd::Pid;
 use postgres_patroni::pgbackrest::read_wal_level;
 use postgres_patroni::{
-    cert_expires_within, cert_key_is_p384, ensure_image_preload_libraries, initdb_started_marker,
-    is_patroni_enabled, is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir,
-    standalone_pitr, sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
+    cert_expires_within, cert_key_is_p384, initdb_started_marker, is_patroni_enabled,
+    is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir, sudo_command, volume_lock,
+    volume_root, EXPECTED_VOLUME_MOUNT_PATH,
 };
 use std::env;
-use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
 const INIT_SSL_SCRIPT: &str = "/usr/local/lib/postgres-ha/init-ssl.sh";
 
-/// postgres-ssl's entrypoint, exactly as that image declares it. The image
-/// build copies its stack in unchanged (see the Dockerfile).
+/// postgres-ssl's entrypoint, exactly as that image declares it. This image
+/// is built FROM postgres-ssl, so the stack is that image's own.
 const POSTGRES_SSL_ENTRYPOINT: [&str; 4] =
     ["/usr/bin/tini", "-g", "--", "/usr/local/bin/wrapper.sh"];
 
-/// Whether this boot is postgres-ssl's to run: standalone mode on a volume
-/// that carries nothing of Patroni's.
+/// argv[1] that turns postgres-wrapper into the orphan-slot reaper that runs
+/// beside a standalone server on a volume a cluster left behind.
+const ORPHAN_SLOT_REAPER_ARG: &str = "--reap-orphan-slots";
+
+/// `# managed by pgbackrest-recovery (patroni-runner)`: the tail that tells
+/// a recovery patroni-runner staged from one postgres-ssl's wrapper staged.
+const PATRONI_STAGED_PITR_MARK: &str = "(patroni-runner)";
+
+/// Standalone mode: everything but `PATRONI_ENABLED=true`.
 ///
-/// A standalone service on this image must be the standalone image, not a
-/// second implementation of it: archive, backups and restore, the
-/// major-upgrade guards and the work after one, collation repair, the locks.
-/// So the boot is handed to postgres-ssl's own entrypoint, whole.
+/// One variable decides the mode, and standalone IS postgres-ssl: the boot
+/// is handed, whole, to that image's entrypoint. Archive, backups and
+/// restore, the major-upgrade guards and the work after one, collation
+/// repair, the volume locks, log routing: all of it is postgres-ssl's code,
+/// with postgres-ssl's messages, whatever the volume's history.
 ///
-/// A volume Patroni has managed is different ground: a reverted cluster
-/// leaves a standby.signal to remove, logical slots that need
-/// `wal_level=logical` to start at all, members' replication slots to reap
-/// and an archive laid out by this image's stack. That boot stays with the
-/// standalone branch of `main`, which knows all of it. The record of an
-/// interrupted first bootstrap counts as Patroni's too: that branch is what
-/// retires it.
-fn boot_belongs_to_postgres_ssl(patroni_enabled: bool, volume_root: &str, pgdata: &str) -> bool {
-    !patroni_enabled
-        && !orphan_slots::pgdata_was_patroni_managed(pgdata)
-        && !Path::new(&initdb_started_marker(volume_root)).exists()
+/// The only thing done here first is clearing what a CLUSTER left on the
+/// volume and postgres-ssl has no reason to know about (a revert to
+/// standalone boots exactly this way):
+/// - a recovery patroni-runner staged and never finished is refused: its
+///   restore_command points at configuration only patroni-runner renders;
+/// - `standby.signal` is removed, so a reverted replica promotes instead of
+///   waiting for a primary that no longer exists;
+/// - the record of an interrupted first bootstrap is removed: what
+///   standalone puts in PGDATA is data, and patroni-runner must not discard
+///   it later on that record's word;
+/// - `wal_level=logical` is kept when the cluster ran with it: Postgres
+///   refuses to start while a logical slot is on disk below it;
+/// - the members' replication slots are reaped by a process started beside
+///   the server (see orphan_slots.rs).
+///
+/// On a volume no cluster touched, none of that finds anything to do.
+fn exec_postgres_ssl() -> Result<()> {
+    let pgdata = pgdata();
+    let volume_root = volume_root();
+    let was_patroni_managed = orphan_slots::pgdata_was_patroni_managed(&pgdata);
+
+    if let Some(reason) = staged_pitr_refusal(&pgdata) {
+        error!("{reason}");
+        std::process::exit(1);
+    }
+
+    let standby_signal = format!("{pgdata}/standby.signal");
+    let initdb_marker = initdb_started_marker(&volume_root);
+    if Path::new(&standby_signal).exists() || Path::new(&initdb_marker).exists() {
+        // Both files belong to a server that may still be shutting down in
+        // the container this one replaces: wait for it the way every boot
+        // does. Released before the handoff; postgres-ssl's wrapper takes
+        // the same lock again for the life of the server.
+        let _runtime_volume_lock =
+            match volume_lock::acquire_volume_runtime_lock(&volume_root, &pgdata) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    error!("{e:#}");
+                    std::process::exit(1);
+                }
+            };
+        for (path, what) in [
+            (
+                &standby_signal,
+                "standby.signal (a reverted replica becomes a standalone primary)",
+            ),
+            (
+                &initdb_marker,
+                "the record of an interrupted first bootstrap",
+            ),
+        ] {
+            match std::fs::remove_file(path) {
+                Ok(()) => info!("Removed {what}"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    error!("Failed to remove {path}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    if was_patroni_managed {
+        if keeps_logical_wal_level(&args, read_wal_level(&pgdata).as_deref()) {
+            info!(
+                "Data directory carries wal_level=logical; preserving it for standalone PostgreSQL"
+            );
+            args.push("-c".to_string());
+            args.push("wal_level=logical".to_string());
+        }
+        // A child of PID 1: once this process execs, tini inherits and reaps
+        // it. It only ever talks to the server over the local socket.
+        let exe = env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/usr/local/bin/postgres-wrapper".to_string());
+        if let Err(e) = Command::new(exe)
+            .arg(ORPHAN_SLOT_REAPER_ARG)
+            .stdin(Stdio::null())
+            .spawn()
+        {
+            warn!("Failed to start the orphan-slot reaper: {e}; member slots stay until the next boot");
+        }
+    }
+
+    info!("Standalone mode: running postgres-ssl's entrypoint");
+    let err = Command::new(POSTGRES_SSL_ENTRYPOINT[0])
+        .args(&POSTGRES_SSL_ENTRYPOINT[1..])
+        .args(&args)
+        .exec();
+    Err(anyhow!("Failed to exec postgres-ssl's entrypoint: {}", err))
 }
 
-/// Run init-ssl.sh. It is idempotent: it keeps certificates that are right
-/// for this boot and re-issues what is not, signing with the CA already on
-/// the volume whenever that CA is usable. `certs_only` keeps it away from
-/// postgresql.conf (it never touches the file in Patroni mode).
+/// Whether to pin `wal_level=logical` on the server's command line: the
+/// cluster ran with it, the command is the server's own (`postgres ...` or
+/// bare flags, what docker-entrypoint turns into the server), and the caller
+/// did not choose a level.
+fn keeps_logical_wal_level(args: &[String], on_disk: Option<&str>) -> bool {
+    let server_command = args
+        .first()
+        .is_some_and(|a| a == "postgres" || a.starts_with('-'));
+    let caller_pinned = args.iter().any(|a| {
+        a.starts_with("wal_level=")
+            || a.starts_with("--wal-level=")
+            || a.starts_with("--wal_level=")
+    });
+    on_disk == Some("logical") && server_command && !caller_pinned
+}
+
 async fn run_init_ssl(certs_only: bool) -> Result<()> {
     let mut cmd = tokio::process::Command::new("bash");
     cmd.arg(INIT_SSL_SCRIPT).env("SSL_DIR", ssl_dir());
@@ -128,28 +223,21 @@ async fn check_and_generate_ssl(telemetry: &Telemetry) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // The standalone supervisor re-runs this binary (as postgres) for the
-    // PITR sidecar; see standalone_pitr and spawn_pitr_sidecar below.
-    if env::args().nth(1).as_deref() == Some(standalone_pitr::SIDECAR_ARG) {
-        let _guard = init_logging("standalone-pitr");
-        standalone_pitr::run_sidecar(pgdata()).await;
+    // exec_postgres_ssl starts this binary again beside a standalone server
+    // on a volume a cluster left behind.
+    if env::args().nth(1).as_deref() == Some(ORPHAN_SLOT_REAPER_ARG) {
+        let _guard = init_logging("orphan-slots");
+        orphan_slots::reap_after_boot(pgdata(), Telemetry::from_env("postgres-ha")).await;
         return Ok(());
     }
 
     let _guard = init_logging("postgres-wrapper");
 
-    // Before anything else touches the volume or takes a lock: postgres-ssl's
-    // wrapper checks the mount, takes the same locks and applies the same
-    // major-upgrade guards itself, with its own messages.
-    if boot_belongs_to_postgres_ssl(is_patroni_enabled(), &volume_root(), &pgdata()) {
-        info!(
-            "Standalone mode on a volume Patroni never managed: running postgres-ssl's entrypoint"
-        );
-        let err = Command::new(POSTGRES_SSL_ENTRYPOINT[0])
-            .args(&POSTGRES_SSL_ENTRYPOINT[1..])
-            .args(env::args().skip(1))
-            .exec();
-        return Err(anyhow!("Failed to exec postgres-ssl's entrypoint: {}", err));
+    // One variable decides the mode. Before anything touches the volume or
+    // takes a lock: postgres-ssl's wrapper checks the mount, takes the same
+    // locks and applies the same major-upgrade guards itself.
+    if !is_patroni_enabled() {
+        return exec_postgres_ssl();
     }
 
     let telemetry = Telemetry::from_env("postgres-ha");
@@ -238,9 +326,7 @@ async fn main() -> Result<()> {
         std::process::exit(1);
     }
 
-    let postgres_conf_file = format!("{}/postgresql.conf", pgdata);
-
-    if is_patroni_enabled() {
+    {
         info!("=== Patroni mode enabled ===");
 
         telemetry.send(TelemetryEvent::ComponentStarted {
@@ -297,354 +383,30 @@ async fn main() -> Result<()> {
             .exec();
 
         Err(anyhow!("Failed to exec patroni-runner: {}", err))
-    } else {
-        // At most one node container runs against this volume at a time.
-        // Patroni mode takes this exclusive runtime lock first thing in
-        // patroni-runner (the exec above hands off to it); standalone mode
-        // has no second binary, so take it HERE and hold it from this
-        // resident supervisor for the life of standalone Postgres — the same
-        // stay-alive design the shared upgrade lock above documents. Without
-        // it, two overlapping containers (a redeploy, or an instance restart
-        // during host maintenance) can run two postmasters against one
-        // PGDATA: postmaster.pid's pid/shmem interlocks are namespace-local
-        // and cannot see the other container's postmaster (see volume_lock's
-        // module doc). Taken before anything below mutates PGDATA (ssl
-        // re-apply, standby.signal removal). Timeout fails CLOSED — the
-        // restart policy retries the boot; an unopenable lock file or the
-        // legacy PGDATA-at-the-volume-root first-init layout degrades open
-        // inside acquire_volume_runtime_lock itself.
-        let _runtime_volume_lock =
-            match volume_lock::acquire_volume_runtime_lock(&volume_root(), &pgdata) {
-                Ok(lock) => lock,
-                Err(e) => {
-                    let reason = format!("{e:#}");
-                    error!("{reason}");
-                    telemetry.send(TelemetryEvent::ComponentError {
-                        component: "postgres-wrapper".to_string(),
-                        error: reason,
-                        context: "standalone runtime volume lock".to_string(),
-                    });
-                    std::process::exit(1);
-                }
-            };
-
-        // Standalone Postgres owns PGDATA from here on. A record of an HA
-        // bootstrap's initdb describes a directory patroni-runner would
-        // discard, so it ends here: whatever this mode puts in PGDATA is data.
-        if let Err(e) = std::fs::remove_file(initdb_started_marker(&volume_root())) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                let reason = format!("Failed to remove the initdb-started record: {e}");
-                error!("{reason}");
-                telemetry.send(TelemetryEvent::ComponentError {
-                    component: "postgres-wrapper".to_string(),
-                    error: reason,
-                    context: "standalone boot".to_string(),
-                });
-                std::process::exit(1);
-            }
-        }
-
-        // A staged point-in-time recovery must finish under the mode that
-        // staged it. Fail-stop BEFORE any conf handling below so a
-        // mid-staged-PITR volume is never touched, let alone blind-booted.
-        if let Some(reason) = staged_pitr_refusal(&pgdata) {
-            error!("{reason}");
-            telemetry.send(TelemetryEvent::ComponentError {
-                component: "postgres-wrapper".to_string(),
-                error: reason,
-                context: "standalone boot".to_string(),
-            });
-            std::process::exit(1);
-        }
-
-        let ssl_dir = ssl_dir();
-        let server_crt = format!("{}/server.crt", ssl_dir);
-
-        // Keep the certificates right for this boot: init-ssl.sh re-issues
-        // a server certificate that is expiring, damaged, or does not name
-        // the hostnames this service is reached by, and keeps the CA.
-        // Certificates only: postgresql.conf is handled just below.
-        if Path::new(&server_crt).exists() {
-            run_init_ssl(true).await?;
-        }
-
-        if Path::new(&postgres_conf_file).exists() && !Path::new(&server_crt).exists() {
-            info!("Database missing certificate, generating...");
-            run_init_ssl(false).await?;
-        }
-
-        // Re-apply the ssl settings when the certificate exists but
-        // postgresql.conf doesn't reference it. The checks above are keyed on
-        // the CERTIFICATE, which lives outside PGDATA and therefore survives
-        // anything that replaces the data directory — a major upgrade
-        // promotes a freshly initdb'd PGDATA, so postgresql.conf loses
-        // `ssl = on` while server.crt is still right there. The result is a
-        // database that silently comes back with SSL off, rejecting every
-        // sslmode=require client. Keying this on the CONFIG instead self-heals
-        // that and any other path that resets postgresql.conf (mirrors
-        // postgres-ssl's wrapper.sh fix for the same bug).
-        if Path::new(&postgres_conf_file).exists() && Path::new(&server_crt).exists() {
-            let has_ssl_directive = std::fs::read_to_string(&postgres_conf_file)
-                .map(|contents| postgresql_conf_has_ssl_directive(&contents))
-                .unwrap_or(false);
-
-            if !has_ssl_directive {
-                info!(
-                    "postgresql.conf has no ssl directive but certificates exist, re-applying..."
-                );
-                let ssl_conf = format!(
-                    "ssl = on\nssl_cert_file = '{ssl_dir}/server.crt'\nssl_key_file = '{ssl_dir}/server.key'\nssl_ca_file = '{ssl_dir}/root.crt'\n"
-                );
-                let append_result = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&postgres_conf_file)
-                    .and_then(|mut f| f.write_all(ssl_conf.as_bytes()));
-                if let Err(e) = append_result {
-                    error!(error = %e, "Failed to re-apply ssl settings to postgresql.conf");
-                    std::process::exit(1);
-                }
-            }
-        }
-
-        // Ensure the image's preload libraries (pg_stat_statements, pgaudit)
-        // are configured on volumes initialized before they were
-        if let Err(e) = ensure_image_preload_libraries(&pgdata) {
-            warn!(error = %e, "Failed to configure the image preload libraries");
-        }
-
-        // If this was a replica (standby), promote it to primary for standalone mode.
-        // This handles the case where a user downgrades from HA to standalone -
-        // the standby.signal file tells PostgreSQL to start as a replica, but
-        // without Patroni there's no primary to replicate from.
-        let standby_signal = format!("{}/standby.signal", pgdata);
-        if Path::new(&standby_signal).exists() {
-            info!("Removing standby.signal to promote replica to standalone primary...");
-            if let Err(e) = std::fs::remove_file(&standby_signal) {
-                error!(error = %e, "Failed to remove standby.signal");
-                std::process::exit(1);
-            }
-        }
-
-        env::remove_var("PGHOST");
-        env::remove_var("PGPORT");
-
-        let mut args: Vec<String> = env::args().skip(1).collect();
-
-        // HA -> standalone is the reverse of the adoption path in
-        // patroni_runner, and it carries the same contract: a cluster that ran
-        // `wal_level=logical` must not come back as `replica`. Here the
-        // contract is not merely about preserving logical decoding — Postgres
-        // REFUSES TO START at all while a logical slot is on disk below
-        // `logical` ("logical replication slot ... exists, but wal_level <
-        // logical"). A reverted cluster carries exactly those slots until the
-        // orphan-slot reaper drops them, and the reaper can only run AFTER
-        // startup, so without this the database never comes up to be repaired.
-        // A caller that pinned its own wal_level keeps it.
-        let caller_pinned_wal_level = args.iter().any(|a| {
-            a.starts_with("wal_level=")
-                || a.starts_with("--wal-level=")
-                || a.starts_with("--wal_level=")
-        });
-        if !caller_pinned_wal_level && read_wal_level(&pgdata).as_deref() == Some("logical") {
-            info!(
-                "Data directory carries wal_level=logical; preserving it for standalone PostgreSQL"
-            );
-            args.push("-c".to_string());
-            args.push("wal_level=logical".to_string());
-        }
-
-        let log_to_stdout = bool::env_parse("LOG_TO_STDOUT", false);
-
-        // WAL archiving + backups when WAL_ARCHIVE_BUCKET is set: the same
-        // pgBackRest stack Patroni mode runs (see standalone_pitr). After the
-        // staged-PITR refusal and the standby.signal promotion above, before
-        // the server starts. Non-fatal by construction: on any problem it
-        // returns no flags and no sidecar, and the boot is today's boot.
-        let pitr = standalone_pitr::prepare(&pgdata, &volume_root(), &args, &telemetry);
-        args.extend(pitr.extra_args.iter().cloned());
-
-        info!("Starting standalone PostgreSQL...");
-
-        let mut cmd = Command::new("/usr/local/bin/docker-entrypoint.sh");
-        cmd.args(&args);
-
-        if log_to_stdout {
-            cmd.stderr(Stdio::inherit());
-        }
-
-        // Spawn docker-entrypoint as a CHILD and stay resident — never exec.
-        // The volume-upgrade lock's fd is O_CLOEXEC (std opens every fd that
-        // way), so an exec here would release the flock at the moment of
-        // handoff and leave the entire life of standalone Postgres
-        // unprotected against an upgrade job. Holding it from a process that
-        // stays alive is the same design postgres-ssl's wrapper.sh documents
-        // ("opened by THIS shell, which stays alive as PID 1 —
-        // docker-entrypoint.sh below is a child, not an exec").
-        //
-        // Staying resident makes this process the container's long-lived
-        // PID 1, so it also inherits every orphaned descendant; the
-        // waitpid(-1) loop reaps them. Blanket reaping is safe here for the
-        // same reason patroni_runner's mini-init argues: this process never
-        // runs a subprocess it awaits itself past this point (every earlier
-        // one was awaited to completion above), so waitpid(-1) can only ever
-        // collect this child, the PITR sidecar below (a std child the loop
-        // owns), or orphans. Terminal signals forward raw to the child
-        // (async-signal-safe: atomic load + kill), and the child's exit
-        // status is propagated as ours.
-        let child = cmd
-            .spawn()
-            .context("Failed to spawn docker-entrypoint.sh")?;
-        STANDALONE_CHILD.store(child.id() as i32, Ordering::Relaxed);
-        for sig in [
-            Signal::SIGTERM,
-            Signal::SIGINT,
-            Signal::SIGQUIT,
-            Signal::SIGHUP,
-        ] {
-            // SAFETY: handler is async-signal-safe (atomic load + kill).
-            unsafe {
-                let _ = nix::sys::signal::signal(sig, SigHandler::Handler(standalone_forward));
-            }
-        }
-
-        // A reverted HA cluster leaves the members' physical replication
-        // slots behind on this (former leader's) data directory, and nothing
-        // drops them once Patroni is gone: each pins WAL without bound until
-        // the volume fills. Gated on Patroni's own footprint in PGDATA so a
-        // standalone that was never HA is not touched; runs beside the server
-        // and judges only after a grace window for legitimate consumers to
-        // reconnect. In-process over the local socket — no child process, so
-        // the waitpid(-1) loop below cannot steal an exit status it awaits.
-        // See orphan_slots.rs.
-        if orphan_slots::pgdata_was_patroni_managed(&pgdata) {
-            tokio::spawn(orphan_slots::reap_after_boot(
-                pgdata.clone(),
-                telemetry.clone(),
-            ));
-        }
-
-        // The PITR sidecar (stanza bootstrap + backup watcher) is a second
-        // direct child. The loop below collects it like any orphan and
-        // restarts it if it ever exits, so backups resume without a redeploy.
-        let mut sidecar = if pitr.run_sidecar {
-            spawn_pitr_sidecar(&telemetry)
-        } else {
-            None
-        };
-
-        let child_pid = Pid::from_raw(child.id() as i32);
-        loop {
-            match waitpid(Pid::from_raw(-1), None) {
-                Ok(WaitStatus::Exited(pid, code)) if pid == child_pid => {
-                    stop_pitr_sidecar(sidecar);
-                    std::process::exit(code)
-                }
-                Ok(WaitStatus::Signaled(pid, sig, _)) if pid == child_pid => {
-                    stop_pitr_sidecar(sidecar);
-                    std::process::exit(128 + sig as i32)
-                }
-                Ok(status @ (WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _)))
-                    if Some(pid) == sidecar =>
-                {
-                    warn!(
-                        ?status,
-                        "standalone PITR sidecar exited; restarting it in 30s"
-                    );
-                    std::thread::sleep(PITR_SIDECAR_RESTART_DELAY);
-                    sidecar = spawn_pitr_sidecar(&telemetry);
-                }
-                // An orphan reaped — the point of standing here.
-                Ok(_) => {}
-                Err(nix::errno::Errno::EINTR) => {}
-                // No children at all: the real child is gone without us
-                // seeing its status (should not happen; don't spin on it).
-                Err(nix::errno::Errno::ECHILD) => std::process::exit(0),
-                Err(e) => {
-                    error!("standalone supervisor: waitpid failed: {e}; exiting");
-                    std::process::exit(1);
-                }
-            }
-        }
     }
 }
 
-const PITR_SIDECAR_RESTART_DELAY: Duration = Duration::from_secs(30);
-
-/// Start the standalone PITR sidecar: this binary again, as `postgres`, with
-/// [`standalone_pitr::SIDECAR_ARG`]. A std (not tokio) child on purpose — the
-/// supervisor's `waitpid(-1)` loop owns its exit status. Failure to start is
-/// reported and leaves the server running without backups.
-fn spawn_pitr_sidecar(telemetry: &Telemetry) -> Option<Pid> {
-    let exe = env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/usr/local/bin/postgres-wrapper".to_string());
-    let mut cmd = if nix::unistd::geteuid().is_root() {
-        let mut c = Command::new("gosu");
-        c.args(["postgres", exe.as_str()]);
-        c
-    } else {
-        Command::new(&exe)
-    };
-    cmd.arg(standalone_pitr::SIDECAR_ARG).stdin(Stdio::null());
-    match cmd.spawn() {
-        Ok(child) => {
-            info!(pid = child.id(), "standalone PITR sidecar started");
-            Some(Pid::from_raw(child.id() as i32))
-        }
-        Err(e) => {
-            let error =
-                format!("failed to start the standalone PITR sidecar: {e}; no backups this boot");
-            warn!("{error}");
-            telemetry.send(TelemetryEvent::ComponentError {
-                component: "postgres-wrapper".to_string(),
-                error,
-                context: "standalone PITR sidecar".to_string(),
-            });
-            None
-        }
-    }
-}
-
-/// Stop the sidecar when the server is gone, so it never outlives the
-/// supervisor when this is not the container's PID 1.
-fn stop_pitr_sidecar(sidecar: Option<Pid>) {
-    if let Some(pid) = sidecar {
-        let _ = nix::sys::signal::kill(pid, Signal::SIGTERM);
-    }
-}
-
-/// PID of the spawned docker-entrypoint child, for the standalone
-/// supervisor's signal-forwarding handler. Written exactly once, before the
-/// handlers are installed. Mirrors patroni_runner's MINI_INIT_CHILD.
-static STANDALONE_CHILD: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn standalone_forward(sig: nix::libc::c_int) {
-    let pid = STANDALONE_CHILD.load(Ordering::Relaxed);
-    if pid > 0 {
-        // Async-signal-safe: raw kill only.
-        unsafe { nix::libc::kill(pid, sig) };
-    }
-}
-
-/// Refuse to boot standalone over a mid-staged point-in-time recovery.
+/// Refuse to boot standalone over a point-in-time recovery that
+/// patroni-runner staged and that has not finished.
 ///
 /// patroni-runner stages PITR by writing `{pgdata}/recovery.signal` plus a
 /// managed recovery block in postgresql.auto.conf; Postgres removes the
 /// signal only when the replay reaches its target and promotes. If the
 /// signal is still present when the service is reverted to standalone, the
-/// replay never finished — booting docker-entrypoint over it would start
-/// Postgres in archive recovery against half-configured recovery state (the
-/// staged restore_command points at a recovery-source conf only
-/// patroni-runner renders), a mid-restore database at best and a boot loop
-/// at worst. Which way out is right is the OPERATOR's call, not this
-/// wrapper's — so fail-stop naming the file, never silently delete it.
+/// replay never finished, and its restore_command points at a
+/// recovery-source conf only patroni-runner renders: a mid-restore database
+/// at best and a boot loop at worst. Which way out is right is the
+/// OPERATOR's call, so fail-stop naming the file, never silently delete it.
 ///
-/// Returns the refusal message when `recovery.signal` exists, `None`
-/// otherwise. (`standby.signal` stays wrapper-handled below: removing it is
-/// the safe, intended promotion of a reverted replica.)
+/// A `recovery.signal` WITHOUT patroni-runner's block is postgres-ssl's own
+/// restore in progress, and its wrapper finishes it: no refusal.
 fn staged_pitr_refusal(pgdata: &str) -> Option<String> {
     let recovery_signal = format!("{pgdata}/recovery.signal");
     if !Path::new(&recovery_signal).exists() {
+        return None;
+    }
+    let auto_conf = std::fs::read_to_string(format!("{pgdata}/postgresql.auto.conf")).ok()?;
+    if !auto_conf.contains(PATRONI_STAGED_PITR_MARK) {
         return None;
     }
     Some(format!(
@@ -657,102 +419,84 @@ fn staged_pitr_refusal(pgdata: &str) -> Option<String> {
     ))
 }
 
-/// True if `contents` has a top-level `ssl = ...` directive (any whitespace,
-/// with or without the `=` spaced out). Deliberately does NOT match
-/// `ssl_cert_file` / `ssl_key_file` / `ssl_ca_file` — a promoted, freshly
-/// initdb'd postgresql.conf has none of the `ssl_*` lines either, but the
-/// discriminating one for "did SSL survive" is the top-level toggle.
-fn postgresql_conf_has_ssl_directive(contents: &str) -> bool {
-    contents.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix("ssl")
-            .is_some_and(|rest| rest.trim_start().starts_with('='))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn ssl_directive_detected_when_present() {
-        assert!(postgresql_conf_has_ssl_directive("ssl = on\nport = 5432"));
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| a.to_string()).collect()
     }
 
     #[test]
-    fn ssl_directive_detected_regardless_of_spacing() {
-        assert!(postgresql_conf_has_ssl_directive("ssl=on"));
-        assert!(postgresql_conf_has_ssl_directive("  ssl   =   on  "));
-    }
-
-    #[test]
-    fn ssl_directive_absent_on_freshly_initdbd_conf() {
-        assert!(!postgresql_conf_has_ssl_directive(
-            "port = 5432\nmax_connections = 100\n"
+    fn logical_wal_level_is_kept_for_the_servers_own_command_only() {
+        let server = args(&["postgres", "-p", "5432"]);
+        assert!(keeps_logical_wal_level(&server, Some("logical")));
+        assert!(keeps_logical_wal_level(
+            &args(&["-c", "x=1"]),
+            Some("logical")
         ));
-    }
-
-    #[test]
-    fn ssl_cert_file_alone_does_not_count_as_the_toggle() {
-        // A config could in principle carry ssl_cert_file/ssl_key_file
-        // without the top-level `ssl = on` toggle actually being set —
-        // that's not "SSL survived", it's SSL still off with stale paths.
-        assert!(!postgresql_conf_has_ssl_directive(
-            "ssl_cert_file = '/etc/ssl/server.crt'"
+        // Not logical on disk, or unknown: nothing to keep.
+        assert!(!keeps_logical_wal_level(&server, Some("replica")));
+        assert!(!keeps_logical_wal_level(&server, None));
+        // The caller chose a level.
+        assert!(!keeps_logical_wal_level(
+            &args(&["postgres", "-c", "wal_level=replica"]),
+            Some("logical")
         ));
-    }
-
-    #[test]
-    fn standalone_on_a_volume_patroni_never_managed_is_postgres_ssls_boot() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_str().unwrap();
-        let pgdata = dir.path().join("pgdata");
-        std::fs::create_dir_all(&pgdata).unwrap();
-        let pgdata = pgdata.to_str().unwrap();
-
-        // Empty volume, or a database postgres-ssl created.
-        assert!(boot_belongs_to_postgres_ssl(false, root, pgdata));
-        // Patroni mode is never handed over.
-        assert!(!boot_belongs_to_postgres_ssl(true, root, pgdata));
-
-        // A reverted cluster keeps this image's standalone branch.
-        let dynamic = Path::new(pgdata).join(orphan_slots::PATRONI_DYNAMIC_CONFIG_FILE);
-        std::fs::write(&dynamic, "{}").unwrap();
-        assert!(!boot_belongs_to_postgres_ssl(false, root, pgdata));
-        std::fs::remove_file(&dynamic).unwrap();
-
-        // So does the record of an interrupted first bootstrap.
-        std::fs::write(initdb_started_marker(root), "").unwrap();
-        assert!(!boot_belongs_to_postgres_ssl(false, root, pgdata));
+        // A start command of the customer's own is not the server's argv.
+        assert!(!keeps_logical_wal_level(
+            &args(&["/bin/sh", "-c", "exec docker-entrypoint.sh postgres"]),
+            Some("logical")
+        ));
+        assert!(!keeps_logical_wal_level(&[], Some("logical")));
     }
 
     #[test]
     fn no_recovery_signal_means_no_refusal() {
-        let dir = std::env::temp_dir().join(format!("pitr_refusal_none_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         // A reverted replica's standby.signal alone must NOT refuse the boot —
         // removing it is the wrapper's intended promotion path.
-        std::fs::write(dir.join("standby.signal"), "").unwrap();
+        std::fs::write(dir.path().join("standby.signal"), "").unwrap();
+        std::fs::write(
+            dir.path().join("postgresql.auto.conf"),
+            "# managed by pgbackrest-recovery (patroni-runner)\n",
+        )
+        .unwrap();
 
-        assert!(staged_pitr_refusal(dir.to_str().unwrap()).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(staged_pitr_refusal(dir.path().to_str().unwrap()).is_none());
     }
 
     #[test]
-    fn recovery_signal_refuses_and_names_the_file_and_both_ways_out() {
-        let dir = std::env::temp_dir().join(format!("pitr_refusal_some_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("recovery.signal"), "").unwrap();
+    fn postgres_ssls_own_restore_in_progress_is_not_refused() {
+        // recovery.signal without patroni-runner's block: postgres-ssl's
+        // wrapper staged it and finishes it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("recovery.signal"), "").unwrap();
+        assert!(staged_pitr_refusal(dir.path().to_str().unwrap()).is_none());
+        std::fs::write(
+            dir.path().join("postgresql.auto.conf"),
+            "restore_command = 'pgbackrest --stanza=main archive-get %f \"%p\"'\n",
+        )
+        .unwrap();
+        assert!(staged_pitr_refusal(dir.path().to_str().unwrap()).is_none());
+    }
 
-        let reason = staged_pitr_refusal(dir.to_str().unwrap())
-            .expect("a present recovery.signal must refuse the standalone boot");
+    #[test]
+    fn a_recovery_patroni_runner_staged_refuses_and_names_the_file_and_both_ways_out() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("recovery.signal"), "").unwrap();
+        std::fs::write(
+            dir.path().join("postgresql.auto.conf"),
+            "# managed by pgbackrest-recovery (patroni-runner)\nrestore_command = 'x'\n",
+        )
+        .unwrap();
+
+        let reason = staged_pitr_refusal(dir.path().to_str().unwrap())
+            .expect("a recovery patroni-runner staged must refuse the standalone boot");
         assert!(reason.contains("recovery.signal"));
         assert!(reason.contains("PATRONI_ENABLED=true"));
         assert!(reason.contains("remove"));
         // The signal file must survive the refusal — never silently deleted.
-        assert!(dir.join("recovery.signal").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dir.path().join("recovery.signal").exists());
     }
 }
