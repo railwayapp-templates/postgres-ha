@@ -124,6 +124,8 @@ RUN echo "refresh key: ${APT_REFRESH}" \
     python3-pip \
     curl \
     pgbackrest \
+    ca-certificates \
+    jq \
     "${PGVECTOR_PKG}" \
     "${PGAUDIT_PKG}" \
     && POSTGIS_VERSION="$(postgis-newest-loadable.sh "${POSTGRES_VERSION}" "${POSTGIS_PKG_VERSION}")" \
@@ -149,6 +151,7 @@ RUN mkdir -p /home/postgres /var/run/postgresql /etc/patroni /etc/pgbackrest \
 
 # Copy SSL init script, archive-push wrapper, and Rust binaries
 COPY --chmod=755 postgres-patroni/init-ssl.sh /docker-entrypoint-initdb.d/init-ssl.sh
+COPY --chmod=755 postgres-patroni/standalone-initdb-hook.sh /docker-entrypoint-initdb.d/99-standalone-archive.sh
 # /usr/local/bin precedes /usr/bin for Rust, Patroni, shell wrappers, and
 # operator commands. Leave the packaged binary intact behind the launcher.
 COPY --chmod=755 postgres-patroni/pgbackrest-env-wrapper.sh /usr/local/bin/pgbackrest
