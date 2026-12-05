@@ -13,7 +13,8 @@ use postgres_patroni::pgbackrest::read_wal_level;
 use postgres_patroni::{
     cert_expires_within, cert_key_is_p384, ensure_image_preload_libraries, initdb_started_marker,
     is_patroni_enabled, is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir,
-    standalone_pitr, sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
+    standalone_pitr, standalone_restore, sudo_command, volume_lock, volume_root,
+    EXPECTED_VOLUME_MOUNT_PATH,
 };
 use std::env;
 use std::io::Write;
@@ -324,6 +325,22 @@ async fn main() -> Result<()> {
             std::process::exit(1);
         }
 
+        // A restored service on an empty volume: pgbackrest restore fills
+        // PGDATA from the source's repository before anything below reads
+        // it (the certificates step keys on postgresql.conf). A failed
+        // restore stops the boot: an initdb in its place would be a new,
+        // empty database under the restored service's name.
+        if let Err(e) = standalone_restore::restore_if_empty_volume(&pgdata) {
+            let reason = format!("{e:#}");
+            error!("{reason}");
+            telemetry.send(TelemetryEvent::ComponentError {
+                component: "postgres-wrapper".to_string(),
+                error: reason,
+                context: "standalone restore".to_string(),
+            });
+            std::process::exit(1);
+        }
+
         let ssl_dir = ssl_dir();
         let server_crt = format!("{}/server.crt", ssl_dir);
 
@@ -336,8 +353,16 @@ async fn main() -> Result<()> {
         }
 
         if Path::new(&postgres_conf_file).exists() && !Path::new(&server_crt).exists() {
-            info!("Database missing certificate, generating...");
-            run_init_ssl(false).await?;
+            if standalone_restore::restored_here(&pgdata) {
+                // The restored postgresql.conf already carries the ssl block;
+                // the certificates were not in the backup (they live outside
+                // PGDATA).
+                info!("Generating SSL certs after restore (cert files were not in pgbackrest backup)...");
+                run_init_ssl(true).await?;
+            } else {
+                info!("Database missing certificate, generating...");
+                run_init_ssl(false).await?;
+            }
         }
 
         // Re-apply the ssl settings when the certificate exists but
@@ -432,11 +457,46 @@ async fn main() -> Result<()> {
         // the server starts. Non-fatal by construction: on any problem it
         // returns no flags and no sidecar, and the boot is today's boot.
         let pitr = standalone_pitr::prepare(&pgdata, &volume_root(), &args, &telemetry);
+        // Point-in-time recovery: stage the replay on a restored service,
+        // retire it once it promoted, or clear what a restore left when
+        // no restore source is configured any more.
+        if standalone_restore::clear_recovery_state(&pgdata) {
+            info!("pgbackrest: cleared stale archive/recovery state for the disabled role(s)");
+        }
+        if let Err(e) = standalone_restore::configure_recovery(&pgdata, &volume_root()) {
+            let reason = format!("staging the point-in-time recovery failed: {e:#}");
+            error!("{reason}");
+            telemetry.send(TelemetryEvent::ComponentError {
+                component: "postgres-wrapper".to_string(),
+                error: reason,
+                context: "standalone restore".to_string(),
+            });
+            std::process::exit(1);
+        }
+
+        // A replay boot (recovery.signal staged by a restore): restartpoints
+        // reclaim pg_wal at the earliest source checkpoint instead of at
+        // whatever cadence the restored configuration sets.
+        args.extend(standalone_restore::replay_boot_args(&pgdata));
 
         info!("Starting standalone PostgreSQL...");
 
         let mut cmd = Command::new("/usr/local/bin/docker-entrypoint.sh");
         cmd.args(&args);
+        // The server and every command it runs (archive_command,
+        // restore_command) take the repository from the config files, as on
+        // the standalone image: pgbackrest.conf for this service's own
+        // repository (archive-push reads the repo path from the marker), the
+        // recovery-source conf for a restore. The PGBACKREST_REPO1_*
+        // variables exported for the sidecar would override both, since
+        // pgBackRest ranks the environment above any config file: a restored
+        // service that also archives fetched its replay WAL from its own,
+        // empty bucket and never started.
+        for (name, _) in env::vars() {
+            if name.starts_with("PGBACKREST_REPO1_") {
+                cmd.env_remove(&name);
+            }
+        }
 
         // LOG_TO_STDOUT moves the SERVER's log stream from stderr to stdout.
         // Postgres writes every level it has, LOG through PANIC, to one
@@ -673,6 +733,14 @@ fn staged_pitr_refusal(pgdata: &str) -> Option<String> {
     if !Path::new(&recovery_signal).exists() {
         return None;
     }
+    // A recovery.signal without patroni-runner's managed block is a
+    // standalone restore in progress (standalone_restore stages it with its
+    // own files), and standalone finishes it.
+    let auto_conf =
+        std::fs::read_to_string(format!("{pgdata}/postgresql.auto.conf")).unwrap_or_default();
+    if !auto_conf.contains("# managed by pgbackrest-recovery (patroni-runner)") {
+        return None;
+    }
     Some(format!(
         "{recovery_signal} exists: a point-in-time recovery staged in HA mode has not completed \
          on this volume. Refusing to boot standalone over it. Either (1) re-enable HA \
@@ -769,9 +837,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("recovery.signal"), "").unwrap();
+        // A standalone restore's own recovery.signal is not refused.
+        assert!(staged_pitr_refusal(dir.to_str().unwrap()).is_none());
+        std::fs::write(
+            dir.join("postgresql.auto.conf"),
+            "# managed by pgbackrest-recovery (patroni-runner)\nrestore_command = 'x'\n",
+        )
+        .unwrap();
 
         let reason = staged_pitr_refusal(dir.to_str().unwrap())
-            .expect("a present recovery.signal must refuse the standalone boot");
+            .expect("a recovery patroni-runner staged must refuse the standalone boot");
         assert!(reason.contains("recovery.signal"));
         assert!(reason.contains("PATRONI_ENABLED=true"));
         assert!(reason.contains("remove"));
