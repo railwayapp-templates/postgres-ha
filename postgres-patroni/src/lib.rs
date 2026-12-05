@@ -19,10 +19,13 @@ pub mod volume_lock;
 pub mod wal_archive;
 
 // Re-export path utilities
-pub use paths::{pgdata, ssl_dir, volume_root, EXPECTED_VOLUME_MOUNT_PATH};
+pub use paths::{initdb_started_marker, pgdata, ssl_dir, volume_root, EXPECTED_VOLUME_MOUNT_PATH};
 
 // Re-export SSL utilities
-pub use ssl::{cert_expires_within, is_valid_x509v3_cert};
+pub use ssl::{
+    cert_expires_within, cert_key_is_p384, choose_ssl_groups, is_valid_x509v3_cert,
+    ssl_groups_from_env, DEFAULT_SSL_GROUPS,
+};
 
 // Re-export common utilities
 pub use common::{ConfigExt, RailwayEnv, Telemetry, TelemetryEvent};
@@ -61,9 +64,8 @@ pub async fn sudo_command(args: &[&str]) -> Result<()> {
 /// shared_preload_libraries, so `CREATE EXTENSION pgaudit` — the dashboard's
 /// Install button — only works when it is already here) while costing nothing
 /// until `pgaudit.log` is set. Standalone mode writes them into the config
-/// files below; Patroni mode seeds the same list into DCS at bootstrap
-/// (patroni/yaml.rs) and reconciles it into DCS on every node boot
-/// (patroni/reconcile.rs) for clusters bootstrapped before.
+/// files below; Patroni mode renders it into each member's own patroni.yml
+/// on top of the DCS list (patroni/preload.rs), never into DCS itself.
 pub const IMAGE_PRELOAD_LIBRARIES: [&str; 2] = ["pg_stat_statements", "pgaudit"];
 
 fn is_preload_assignment(line: &str) -> bool {

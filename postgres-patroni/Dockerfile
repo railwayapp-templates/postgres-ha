@@ -67,6 +67,10 @@ ARG PATRONI_VERSION=4.1.3
 # prunes the whole minor from the pool, the daily rebuild fails loudly -
 # a human decides, never a nightly accident.
 ARG PGVECTOR_PKG_VERSION=0.8.*
+# PostGIS is pinned at its minor the same way (this image has no Postgres 13,
+# so every major takes 3.7). Its build is picked by postgis-newest-loadable.sh,
+# which checks that the library loads on the held minor (copy of postgres-ssl's).
+ARG POSTGIS_PKG_VERSION=3.7.*
 # pgaudit is deliberately NOT version-pinned (mirrors postgres-ssl). Upstream
 # keeps one release branch per Postgres major (1.5 for 13, 1.6 for 14, 1.7
 # for 15, 16.x for 16, 17.x for 17, ...) and pgdg's postgresql-<major>-pgaudit
@@ -75,9 +79,9 @@ ARG PGVECTOR_PKG_VERSION=0.8.*
 # rebuild to drift across. Within a branch, patch releases ship empty catalog
 # upgrade scripts (1.7->1.7.1, 16.0->16.1 are both bare \echo guards), so a
 # refreshed .so under an older catalog is the same bugfix stream the pgvector
-# wildcard admits. The image preloads it next to pg_stat_statements (DCS seed
-# in patroni/yaml.rs, reconciled into DCS on every node boot for older
-# clusters; init-ssl.sh + postgres-wrapper in standalone mode): pgaudit
+# wildcard admits. The image preloads it next to pg_stat_statements (each
+# member's own patroni.yml, patroni/preload.rs, never DCS; init-ssl.sh +
+# postgres-wrapper in standalone mode): pgaudit
 # refuses to load any other way, and preloaded with pgaudit.log unset it is
 # inert, so CREATE EXTENSION pgaudit simply works (see README "Extensions").
 
@@ -94,9 +98,25 @@ ARG APT_REFRESH=none
 # minor, so an unheld `apt-get upgrade` silently turns a pinned :16.12 image
 # into one that bundles 16.14, poisoning the tag's contract. Everything else
 # (glibc, openssl, libpq, ...) upgrades freely.
+# newest_installable: when PGDG rebuilds an extension against a new Postgres
+# minor, the rebuilt package depends on that minor and the previous build
+# stays in the pool. Each extension is installed at the newest build whose
+# dependencies the held minor satisfies: the latest one on the major's newest
+# minor, the build made for it on a pinned older minor.
+COPY --chmod=755 postgres-patroni/postgis-newest-loadable.sh /usr/local/bin/postgis-newest-loadable.sh
 RUN echo "refresh key: ${APT_REFRESH}" \
     && apt-mark hold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \
     && apt-get update && apt-get upgrade -y \
+    && newest_installable() { \
+         for v in $(apt-cache madison "$1" | awk -F'|' '{gsub(/ /, "", $2); if (!seen[$2]++) print $2}'); do \
+           case "$v" in $2) ;; *) continue ;; esac; \
+           if apt-get install -s --no-install-recommends "$1=$v" >/dev/null 2>&1; then echo "$1=$v"; return 0; fi; \
+         done; \
+         echo "no build of $1 matching '$2' installs against the held Postgres minor" >&2; return 1; \
+       } \
+    && PGVECTOR_PKG=$(newest_installable "postgresql-${POSTGRES_VERSION}-pgvector" "${PGVECTOR_PKG_VERSION}") \
+    && PGAUDIT_PKG=$(newest_installable "postgresql-${POSTGRES_VERSION}-pgaudit" "*") \
+    && echo "extensions: ${PGVECTOR_PKG} ${PGAUDIT_PKG}" \
     && apt-get install -y --no-install-recommends \
     openssl \
     sudo \
@@ -104,8 +124,10 @@ RUN echo "refresh key: ${APT_REFRESH}" \
     python3-pip \
     curl \
     pgbackrest \
-    "postgresql-${POSTGRES_VERSION}-pgvector=${PGVECTOR_PKG_VERSION}" \
-    "postgresql-${POSTGRES_VERSION}-pgaudit" \
+    "${PGVECTOR_PKG}" \
+    "${PGAUDIT_PKG}" \
+    && POSTGIS_VERSION="$(postgis-newest-loadable.sh "${POSTGRES_VERSION}" "${POSTGIS_PKG_VERSION}")" \
+    && echo "postgis: postgresql-${POSTGRES_VERSION}-postgis-3=${POSTGIS_VERSION}" \
     && apt-mark unhold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
@@ -133,6 +155,7 @@ COPY --chmod=755 postgres-patroni/pgbackrest-env-wrapper.sh /usr/local/bin/pgbac
 COPY --chmod=755 postgres-patroni/pgbackrest-archive-push-wrapper.sh /usr/local/bin/pgbackrest-archive-push-wrapper.sh
 COPY --chmod=755 postgres-patroni/pgbackrest-archive-get-wrapper.sh /usr/local/bin/pgbackrest-archive-get-wrapper.sh
 COPY --chmod=755 postgres-patroni/pgbackrest-replica-restore-wrapper.sh /usr/local/bin/pgbackrest-replica-restore-wrapper.sh
+COPY --chmod=755 postgres-patroni/initdb-first-bootstrap.sh /usr/local/bin/patroni-initdb
 COPY --from=rust-binaries --chmod=755 /postgres-wrapper /usr/local/bin/postgres-wrapper
 COPY --from=rust-binaries --chmod=755 /post-bootstrap /usr/local/bin/post-bootstrap
 COPY --from=rust-binaries --chmod=755 /patroni-runner /usr/local/bin/patroni-runner

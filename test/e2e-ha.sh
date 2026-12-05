@@ -1293,15 +1293,10 @@ t_watcher_gap_recovery_full() {
   # gap-recovery diff) rather than the generic "gap-recovery state cleared"
   # message: that message is shared with the unrelated full-backup path
   # (clear_gap_recovery_state's "cleared by full backup" reason), which
-  # reliably fires moments earlier in this same test — the leader's very
-  # first archive-push always fails before stanza-create exists, tripping
-  # decide_gap_recovery's failed_trigger before the initial full has even
-  # landed; decide_action's NEEDS_INITIAL_BACKUP check (which runs before
-  # the gap-marker gate) then takes that full regardless, incidentally
-  # clearing the marker gap-recovery had just written. Matching the bare
-  # substring made this loop's first iteration false-hit on that stale,
-  # pre-existing log line instead of waiting for the diff this test
-  # actually injects the marker to provoke — see
+  # fires whenever a full lands while the marker is present —
+  # decide_action's NEEDS_INITIAL_BACKUP check runs before the gap-marker
+  # gate. Matching the bare substring would false-hit on that line instead
+  # of waiting for the diff this test injects the marker to provoke — see
   # 'no gap-recovery diff' failures for the symptom.
   # grep -c (not -q) keeps the pipe SIGPIPE-free under `set -o pipefail`:
   # -q exits on first match, and once the container's log outgrows the
@@ -1626,15 +1621,15 @@ t_ha_track_commit_timestamp_seeded() {
 # stanza-create, AND /etc/pgbackrest/pgbackrest.conf's repo1-path is
 # rewritten with the per-cluster sub-prefix. Pins port commit 4b52dc9
 # (postgres-ssl PR #50 equivalent).
-# pgaudit is image-managed like pg_stat_statements: seeded into DCS's
-# shared_preload_libraries at bootstrap (yaml.rs) because it refuses to load
-# any other way (so CREATE EXTENSION — the dashboard's Install button — must
-# find it already there) and is inert until pgaudit.log is set. A fresh
-# cluster has it on every member; a cluster seeded before pgaudit (DCS says
-# pg_stat_statements alone) gets it reconciled into DCS by the next member
-# boot (reconcile.rs); that member then restarts itself in place to load it
-# (it started from the pre-patch value), while the members that did not
-# restart stay pending_restart until their next restart.
+# pgaudit is image-managed like pg_stat_statements: each member renders the
+# image libraries into its OWN patroni.yml (local parameters, which win over
+# DCS), on top of the DCS list read at boot (patroni/preload.rs). DCS is
+# seeded with pg_stat_statements alone and never gains pgaudit, so a member
+# on an older image is never told to load it (t_ha_mixed_image_preload).
+# pgaudit refuses to load any other way (so CREATE EXTENSION, the dashboard's
+# Install button, must find it already there) and is inert until pgaudit.log
+# is set. A fresh cluster has it on every member; an operator library put in
+# DCS is kept ahead of the image ones on the member's next boot.
 t_ha_pgaudit_preloaded_by_image() {
   local t=t_ha_pgaudit_preloaded_by_image
   local scope=t-pgaudit-${PG_VERSION}
@@ -1680,62 +1675,162 @@ t_ha_pgaudit_preloaded_by_image() {
   done
   [ "$found" = "1" ] || { ko "$t" "pgaudit extension did not replicate to $replica"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
 
-  # A cluster seeded before pgaudit: DCS names pg_stat_statements alone.
+  # DCS never names the image-only library: an older member reads this list.
+  local cfg
+  cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
+  echo "$cfg" | grep -q '"shared_preload_libraries":[[:space:]]*"pg_stat_statements"' \
+    || { ko "$t" "DCS preload list is not pg_stat_statements alone: $cfg"; teardown_scope "$scope"; return; }
+
+  # An operator library added in DCS is kept, ahead of the image ones, on the
+  # member's next boot; DCS itself is left as the operator wrote it.
   if ! docker exec "$leader" patronictl -c /etc/patroni/patroni.yml edit-config --force \
-       -p "shared_preload_libraries=pg_stat_statements" >/dev/null 2>&1; then
+       -p "shared_preload_libraries=pg_stat_statements,auto_explain" >/dev/null 2>&1; then
     ko "$t" "patronictl edit-config failed"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
   fi
-  local cfg
-  deadline=$(($(date +%s) + 30)); found=0
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
-    if echo "$cfg" | grep -q '"shared_preload_libraries":[[:space:]]*"pg_stat_statements"'; then found=1; break; fi
-    sleep 1
-  done
-  [ "$found" = "1" ] || { ko "$t" "DCS did not take the pre-pgaudit preload list: $cfg"; teardown_scope "$scope"; return; }
-
-  # The next member boot reconciles the image's list back into DCS.
   docker restart "$replica" >/dev/null
   deadline=$(($(date +%s) + 180)); found=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
-    if echo "$cfg" | grep -q '"shared_preload_libraries":[[:space:]]*"pg_stat_statements,pgaudit"'; then found=1; break; fi
-    sleep 3
-  done
-  [ "$found" = "1" ] || { ko "$t" "member boot did not reconcile pgaudit into DCS: $cfg"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
-  logs_match "$replica" "DCS shared_preload_libraries lacks an image library" \
-    || { ko "$t" "the reconcile did not report the preload drift"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
-
-  # The member that wrote the patch restarts its own postgres in place and
-  # comes back with the library loaded — no operator restart for it.
-  deadline=$(($(date +%s) + 180)); found=0
-  while [ "$(date +%s)" -lt "$deadline" ]; do
     libs=$(docker exec -u postgres "$replica" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
-    if [ "$libs" = "pg_stat_statements,pgaudit" ]; then found=1; break; fi
+    if [ "$libs" = "pg_stat_statements,auto_explain,pgaudit" ]; then found=1; break; fi
     sleep 3
   done
-  [ "$found" = "1" ] || { ko "$t" "the patch-writing member did not restart itself with pgaudit loaded (SHOW: '$libs')"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
-  logs_match "$replica" "restarted this member in place to load the image preload libraries" \
-    || { ko "$t" "the self restart was not reported"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
-  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream after the self restart"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  [ "$found" = "1" ] || { ko "$t" "the rebooted member did not load DCS list + pgaudit (SHOW: '$libs')"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
+  cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
+  echo "$cfg" | grep -q '"shared_preload_libraries":[[:space:]]*"pg_stat_statements,auto_explain"' \
+    || { ko "$t" "the member boot rewrote DCS: $cfg"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream after the reboot"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
 
-  # Postmaster-scoped: the other members load it on their next restart. (Here
-  # they never unloaded it — SHOW reports the running postmaster, and only the
-  # restarted replica ever started from the pre-pgaudit value — so this is the
-  # operator's restart being harmless, not the loading itself.)
-  if ! docker exec "$leader" patronictl -c /etc/patroni/patroni.yml restart "$scope" --force >/dev/null 2>&1; then
-    ko "$t" "patronictl restart failed"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  ok "$t"
+  note "leader=$leader; fresh cluster preloaded pgaudit on all members; audit line logged; catalog replicated to $replica; DCS kept pg_stat_statements alone; an operator DCS library was kept on $replica's next boot without DCS being rewritten"
+  teardown_scope "$scope"
+}
+
+# PostGIS ships on every member like pgvector, with no preload. The extension
+# is created on the leader; a replica answers a spatial query through the GiST
+# index, which needs the library loaded there too, and ST_Transform needs
+# PROJ's data files on the member that runs it.
+t_ha_postgis_on_replicas() {
+  local t=t_ha_postgis_on_replicas
+  local scope=t-postgis-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  if ! psql_leader "$leader" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION postgis" \
+       -c "CREATE TABLE places (id int, geom geometry(Point, 4326))" \
+       -c "INSERT INTO places VALUES (1, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326))" \
+       -c "CREATE INDEX places_geom_idx ON places USING gist (geom)" >/dev/null 2>&1; then
+    ko "$t" "CREATE EXTENSION postgis / geometry table failed on the leader"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
   fi
-  leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader after the restart"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
-  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream after the restart"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  local member hit x deadline found
   for member in "$n1" "$n2" "$n3"; do
-    wait_for_pg_accepting "$member" 120 || { ko "$t" "$member not accepting after the restart"; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
-    libs=$(docker exec -u postgres "$member" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
-    assert_eq "$libs" "pg_stat_statements,pgaudit" "reconciled preload list loaded on $member" || { ko "$t" ""; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
+    [ "$member" = "$leader" ] && continue
+    deadline=$(($(date +%s) + 60)); found=0
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      hit=$(docker exec -u postgres "$member" psql -Atq -c "SET enable_seqscan = off" \
+        -c "SELECT id FROM places WHERE ST_DWithin(geom, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326), 0.01)" 2>/dev/null)
+      if [ "$hit" = "1" ]; then found=1; break; fi
+      sleep 2
+    done
+    [ "$found" = "1" ] || { ko "$t" "replica $member did not answer the indexed spatial query (got '$hit')"; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
+    x=$(docker exec -u postgres "$member" psql -Atq -c "SELECT round(ST_X(ST_Transform(geom, 3857))) FROM places" 2>&1)
+    assert_eq "$x" "-5190828" "ST_Transform reaches PROJ's data on $member" || { ko "$t" ""; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
   done
 
   ok "$t"
-  note "leader=$leader; fresh cluster preloaded pgaudit on all members; audit line logged; catalog replicated to $replica; pre-pgaudit DCS reconciled by $replica's boot, which restarted itself; the rest loaded it on the restart"
+  note "leader=$leader; postgis created on the leader; both replicas answered the GiST query and ST_Transform"
+  teardown_scope "$scope"
+}
+
+# A cluster whose members run different images, the state a rolling redeploy,
+# the PITR enable flow (replicas first, switchover, former leader last) or a
+# member pinned to an older tag leaves for a while. The two older members run
+# a published image from before pgaudit shipped (no pgaudit.so); one member is
+# replaced by the image under test. Before preload.rs, that member's boot
+# wrote pgaudit into DCS for everyone, and the old leader's demotion at the
+# switchover restarted its postgres on the old image with pgaudit in the
+# list: "could not access file \"pgaudit\"", crash loop until redeployed.
+# E2E_PREPGAUDIT_IMAGE overrides the older image; by default PG 17 uses the
+# published postgres-patroni:17 build of 2026-09-20 (amd64), other majors skip.
+PREPGAUDIT_IMAGE_17="ghcr.io/railwayapp-templates/postgres-ha/postgres-patroni@sha256:851c0c2d2d1eb592606690bf03fdc90e4d34f6cf806f68dd6f2d30315ea8a9b7"
+t_ha_mixed_image_preload() {
+  local t=t_ha_mixed_image_preload
+  local old_image="${E2E_PREPGAUDIT_IMAGE:-}"
+  if [ -z "$old_image" ]; then
+    if [ "$PG_VERSION" = "17" ]; then old_image="$PREPGAUDIT_IMAGE_17"
+    else ok "$t"; note "skipped: no pre-pgaudit image known for PG ${PG_VERSION} (set E2E_PREPGAUDIT_IMAGE)"; return; fi
+  fi
+  docker image inspect "$old_image" >/dev/null 2>&1 || docker pull -q "$old_image" >/dev/null \
+    || { ko "$t" "could not pull $old_image"; return; }
+  if docker run --rm --entrypoint sh "$old_image" -c "ls /usr/lib/postgresql/${PG_VERSION}/lib/pgaudit.so" >/dev/null 2>&1; then
+    ko "$t" "$old_image ships pgaudit.so; it cannot stand in for a pre-pgaudit member"; return
+  fi
+
+  local scope=t-mixpre-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  local n1 n2 n3
+  read -r n1 n2 n3 < <(IMAGE="$old_image" setup_patroni_cluster "$scope" "$etcd_hosts")
+
+  local leader
+  leader=$(wait_for_leader "$scope" 300) || { ko "$t" "no leader on the old image"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 300 || { ko "$t" "old-image replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  # One replica moves to the image under test, on its own volume.
+  local new_member
+  for n in "$n1" "$n2" "$n3"; do [ "$n" != "$leader" ] && { new_member="$n"; break; }; done
+  run_patroni_node_with_image "$scope" "$etcd_hosts" "$new_member" "$IMAGE"
+  wait_for_replication "$scope" 2 300 || { ko "$t" "the new-image member did not rejoin"; fail_dump "$t" "$new_member" "$leader"; teardown_scope "$scope"; return; }
+  wait_for_pg_accepting "$new_member" 120 || { ko "$t" "$new_member not accepting"; fail_dump "$t" "$new_member"; teardown_scope "$scope"; return; }
+
+  local libs deadline found
+  # Give a DCS write (the old behaviour) time to land before judging it.
+  sleep 20
+  local cfg
+  cfg=$(docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null)
+  if echo "$cfg" | grep -q 'pgaudit'; then
+    ko "$t" "the new-image member put pgaudit into DCS, which the old members load: $cfg"; fail_dump "$t" "$new_member"
+    # Keep going: the demotion below shows what that costs.
+  fi
+
+  # The PITR enable step that broke it: switch over to the new member, which
+  # demotes the old leader and restarts its postgres in place on the old image.
+  local old_leader="$leader"
+  if ! docker exec "$new_member" patronictl -c /etc/patroni/patroni.yml switchover "$scope" \
+       --leader "$old_leader" --candidate "$new_member" --force >/dev/null 2>&1; then
+    ko "$t" "switchover to $new_member failed"; fail_dump "$t" "$new_member" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  leader=$(wait_for_new_leader "$old_leader" 180 "$n1" "$n2" "$n3") || { ko "$t" "no leader after the switchover"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  if ! wait_for_replication "$scope" 2 240; then
+    ko "$t" "the demoted old-image member did not come back as a streaming replica"
+    logs_match "$old_leader" 'could not access file "pgaudit"' && note "$old_leader: could not access file \"pgaudit\" (crash loop)"
+    fail_dump "$t" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  if logs_match "$old_leader" 'could not access file "pgaudit"'; then
+    ko "$t" "the old-image member tried to load pgaudit"; fail_dump "$t" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  # And an in-place restart of the other old member, the crash/OOM case.
+  local other_old
+  for n in "$n1" "$n2" "$n3"; do [ "$n" != "$new_member" ] && [ "$n" != "$old_leader" ] && other_old="$n"; done
+  docker exec "$leader" patronictl -c /etc/patroni/patroni.yml restart "$scope" "$other_old" --force >/dev/null 2>&1 \
+    || { ko "$t" "patronictl restart of $other_old failed"; fail_dump "$t" "$other_old"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "$other_old did not stream after an in-place restart"; fail_dump "$t" "$other_old"; teardown_scope "$scope"; return; }
+  # The member on the image under test loads pgaudit (and so does the leader).
+  deadline=$(($(date +%s) + 120)); found=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    libs=$(docker exec -u postgres "$leader" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
+    if [ "$libs" = "pg_stat_statements,pgaudit" ]; then found=1; break; fi
+    sleep 3
+  done
+  [ "$found" = "1" ] || { ko "$t" "the new-image leader does not load pgaudit (SHOW: '$libs')"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  psql_leader "$leader" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pgaudit" >/dev/null 2>&1 \
+    || { ko "$t" "CREATE EXTENSION pgaudit failed on the new-image leader"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  ok "$t"
+  note "old image $old_image on $old_leader and $other_old, image under test on $new_member; DCS kept pgaudit out; switchover demoted $old_leader and restarted $other_old without a pgaudit load; CREATE EXTENSION pgaudit on the new leader"
   teardown_scope "$scope"
 }
 
@@ -5306,7 +5401,7 @@ t_ha_invalid_bucket_validator() {
 #                                     ssl and HA images (markers + recovery
 #                                     conf). Covered by ssl harness.
 # t_pitr_target_before_retention_window_refuses,
-# t_watcher_gap_recovery_failed_count_path,
+# t_watcher_archive_failure_without_wal_loss_takes_no_backup,
 # t_watcher_reconciles_state_against_bucket_on_boot — defense-in-depth tests
 #                                     against the watcher; behavior is identical
 #                                     to ssl. Covered there.
@@ -6738,6 +6833,255 @@ t_ha_scale_up_joins_authenticated_cluster() {
   teardown_scope "$scope"
 }
 
+# ----- a member that was away while the cluster rotated its password ---------
+#
+# The control plane rotates credentials on the members that are running:
+# `POST /credentials/rotate` on each, in order. A member whose container was
+# not running then (stopped, crashed, removed) takes part in no step. Its
+# volume still pins the previous password, and it comes back with the password
+# variable already carrying the new one. It has to end up streaming from the
+# leader on the new password without anyone redeploying it a second time.
+
+# rotate_call <container> <operation> <new> <current> <request password>
+# One rotation step on one member; echoes the HTTP status.
+rotate_call() {
+  local c="$1" op="$2" new="$3" current="$4" auth="$5"
+  docker exec "$c" curl -s -o /dev/null -w '%{http_code}' --max-time 60 \
+    -u "railway:${auth}" -H 'Content-Type: application/json' \
+    -d "{\"operation\":\"${op}\",\"newPassword\":\"${new}\",\"currentPassword\":\"${current}\"}" \
+    http://localhost:8009/credentials/rotate 2>/dev/null
+}
+
+# rotate_step <operation> <new> <current> <member>...
+# One step on every listed member, presenting the previous password and then
+# the new one (a member's pin moves at its own `member` step). Each member is
+# asked for two minutes: it answers 503 while a role change replays or
+# Patroni reloads. Echoes the refusal and returns 1 when a member never agrees.
+rotate_step() {
+  local op="$1" new="$2" current="$3"; shift 3
+  local m code auth deadline
+  for m in "$@"; do
+    deadline=$(($(date +%s) + 120)); code=""
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      for auth in "$current" "$new"; do
+        code=$(rotate_call "$m" "$op" "$new" "$current" "$auth")
+        [ "$code" = "200" ] && break 2
+      done
+      sleep 3
+    done
+    if [ "$code" != "200" ]; then
+      echo "$op on $m answered $code"
+      return 1
+    fi
+  done
+}
+
+# rotate_cluster_password <etcd container, or ""> <leader> <current> <new> <member>...
+# The control plane's order: preflight and prepare on every member, the role
+# change on the leader, etcd's root password when etcd authenticates, then
+# the member step and the verification on every member.
+rotate_cluster_password() {
+  local etcd="$1" leader="$2" current="$3" new="$4"; shift 4
+  rotate_step preflight "$current" "$current" "$@" || return 1
+  rotate_step prepare "$new" "$current" "$@" || return 1
+  rotate_step database "$new" "$current" "$leader" || return 1
+  if [ -n "$etcd" ]; then
+    if ! printf '%s\n' "$new" | docker exec -i "$etcd" etcdctl "--user=root:${current}" \
+      user passwd root --interactive=false >/dev/null 2>&1; then
+      echo "etcd refused the root password change"
+      return 1
+    fi
+  fi
+  rotate_step member "$new" "$current" "$@" || return 1
+  rotate_step verify "$new" "$current" "$@" || return 1
+}
+
+# peer_login_ok <target> <probe container> <password>
+# A password-authenticated login to <target> from another container. Loopback
+# is `trust` (see t_ha_password_variable_edit_does_not_rotate), so only a
+# connection from a peer exercises the role's password.
+peer_login_ok() {
+  docker exec "$2" psql \
+    "host=$1 port=5432 user=postgres password=$3 dbname=postgres connect_timeout=5" \
+    -tAc "SELECT 1" 2>/dev/null | grep -qx 1
+}
+
+# run_returning_member_case <test> <scope> <etcd auth: on|off> <REST: enforced|sent> <boot: cluster-up|dcs-down>
+#
+#   etcd auth  on:  etcd checks the root password (ETCD_ROOT_PASSWORD), and
+#                   the rotation moves it. off: clusters created before the
+#                   etcd root password, whose etcd accepts anyone.
+#   REST       enforced: PATRONI_RESTAPI_PASSWORD is set, as on the template.
+#                   sent: it is not, as on clusters from before that variable.
+#   boot       cluster-up: the leader answers when the member comes back.
+#                   dcs-down: etcd is unreachable when it boots, and returns
+#                   a while later.
+run_returning_member_case() {
+  local t="$1" scope="$2" etcd_auth="$3" rest="$4" boot="$5"
+  local old=test new=rotated-while-away
+  local pin=/var/lib/postgresql/data/pgdata/.railway_credentials
+  local e1="${scope}-etcd-1" e2="${scope}-etcd-2" e3="${scope}-etcd-3"
+  local n1="${scope}-pg-1" n2="${scope}-pg-2" n3="${scope}-pg-3" n
+
+  local etcd_hosts etcd_node=""
+  if [ "$etcd_auth" = "on" ]; then
+    etcd_hosts=$(setup_etcd_cluster "$scope" -e "ETCD_ROOT_PASSWORD=${old}")
+    etcd_node="$e1"
+  else
+    etcd_hosts=$(setup_etcd_cluster "$scope")
+  fi
+
+  # One password behind every credential from the first boot, as the template
+  # renders it: the rotation refuses a cluster whose credentials are not
+  # coupled, and the pin records whatever the bootstrap ran with.
+  local before=(-e "PATRONI_REPLICATION_PASSWORD=${old}")
+  local after=(-e "POSTGRES_PASSWORD=${new}" -e "PATRONI_SUPERUSER_PASSWORD=${new}"
+               -e "PATRONI_REPLICATION_PASSWORD=${new}")
+  if [ "$rest" = "enforced" ]; then
+    before+=(-e "PATRONI_RESTAPI_PASSWORD=${old}")
+    after+=(-e "PATRONI_RESTAPI_PASSWORD=${new}")
+  fi
+  for n in "$n1" "$n2" "$n3"; do
+    docker rm -f "$n" >/dev/null 2>&1 || true
+    new_volume "${n}-vol"
+  done
+  for n in "$n1" "$n2" "$n3"; do
+    run_patroni_node "$scope" "$etcd_hosts" "$n" "${before[@]}"
+  done
+
+  local leader
+  leader=$(wait_for_leader "$scope" 300) || {
+    ko "$t" "no leader elected"
+    fail_dump "$t" "$n1" "$n2" "$n3" "$e1"
+    teardown_scope "$scope"; return
+  }
+  if ! wait_for_replication "$scope" 2 300; then
+    ko "$t" "replicas did not stream before the rotation"
+    fail_dump "$t" "$leader" "$e1"
+    teardown_scope "$scope"; return
+  fi
+
+  # The member that is away is a replica. To Patroni the cluster's original
+  # service is one more member, so this is also that service being stopped.
+  local away="" stay=""
+  for n in "$n1" "$n2" "$n3"; do
+    [ "$n" = "$leader" ] && continue
+    if [ -z "$away" ]; then away="$n"; else stay="$n"; fi
+  done
+
+  log "removing $away's container (its volume stays); rotating on $leader and $stay"
+  docker rm -f "$away" >/dev/null 2>&1 || true
+  local refusal
+  if ! refusal=$(rotate_cluster_password "$etcd_node" "$leader" "$old" "$new" "$leader" "$stay"); then
+    ko "$t" "the rotation on the running members did not complete: $refusal"
+    fail_dump "$t" "$leader" "$stay"
+    teardown_scope "$scope"; return
+  fi
+  if ! peer_login_ok "$leader" "$stay" "$new" || peer_login_ok "$leader" "$stay" "$old"; then
+    ko "$t" "after the rotation $leader does not accept exactly the new password"
+    fail_dump "$t" "$leader"
+    teardown_scope "$scope"; return
+  fi
+
+  if [ "$boot" = "dcs-down" ]; then
+    log "stopping etcd; starting $away with the new password variable"
+    docker stop "$e1" "$e2" "$e3" >/dev/null 2>&1 || true
+    run_patroni_node "$scope" "$etcd_hosts" "$away" "${after[@]}"
+    # Long enough for the boot to ask the cluster and get no answer.
+    sleep 60
+    if [ "$(docker inspect -f '{{.State.Running}}' "$away" 2>/dev/null)" != "true" ]; then
+      ko "$t" "$away exited while the DCS was unreachable (exit $(docker inspect -f '{{.State.ExitCode}}' "$away" 2>/dev/null)); it has to wait for the cluster's answer"
+      fail_dump "$t" "$away"
+      teardown_scope "$scope"; return
+    fi
+    log "starting etcd again"
+    docker start "$e1" "$e2" "$e3" >/dev/null 2>&1 || true
+  else
+    log "starting $away with the new password variable"
+    run_patroni_node "$scope" "$etcd_hosts" "$away" "${after[@]}"
+  fi
+
+  # It joins on its own: no second redeploy, no restart.
+  local deadline=$(($(date +%s) + 360)) streaming=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ "$(docker inspect -f '{{.State.Running}}' "$away" 2>/dev/null)" != "true" ]; then
+      break
+    fi
+    if docker exec "$away" curl -s http://localhost:8008/patroni 2>/dev/null \
+        | grep -qE '"replication_state":[[:space:]]*"streaming"' \
+      && docker exec "$away" grep -q "$new" "$pin" 2>/dev/null; then
+      streaming=1; break
+    fi
+    sleep 3
+  done
+  if [ "$(docker inspect -f '{{.State.Running}}' "$away" 2>/dev/null)" != "true" ]; then
+    ko "$t" "$away stopped (exit $(docker inspect -f '{{.State.ExitCode}}' "$away" 2>/dev/null)) instead of adopting the password the cluster rotated to"
+    fail_dump "$t" "$away"
+    teardown_scope "$scope"; return
+  fi
+  if [ "$streaming" != "1" ]; then
+    ko "$t" "$away never streamed from the leader on the new password (pin: $(docker exec "$away" grep -c "$new" "$pin" 2>/dev/null || echo unreadable) match)"
+    fail_dump "$t" "$away" "$leader"
+    teardown_scope "$scope"; return
+  fi
+  if [ "$(docker inspect -f '{{.RestartCount}}' "$away" 2>/dev/null)" != "0" ]; then
+    ko "$t" "$away needed a restart to adopt the password"
+    fail_dump "$t" "$away"
+    teardown_scope "$scope"; return
+  fi
+  if ! wait_for_replication "$scope" 2 180; then
+    ko "$t" "the leader does not see two streaming replicas after $away came back"
+    fail_dump "$t" "$leader" "$away"
+    teardown_scope "$scope"; return
+  fi
+  # The role transaction replays on the member once it streams.
+  local replayed=0
+  deadline=$(($(date +%s) + 60))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if peer_login_ok "$away" "$stay" "$new" && ! peer_login_ok "$away" "$stay" "$old"; then
+      replayed=1; break
+    fi
+    sleep 3
+  done
+  if [ "$replayed" != "1" ]; then
+    ko "$t" "$away does not accept exactly the new password after rejoining"
+    fail_dump "$t" "$away"
+    teardown_scope "$scope"; return
+  fi
+  # A rotation that includes it again goes through: its credentials are coupled.
+  local code
+  code=$(rotate_call "$away" preflight "$new" "$new" "$new")
+  if [ "$code" != "200" ]; then
+    ko "$t" "$away answers $code to a rotation preflight after rejoining (want 200)"
+    fail_dump "$t" "$away"
+    teardown_scope "$scope"; return
+  fi
+
+  ok "$t"
+  note "leader=$leader; $away was away for the rotation and rejoined streaming on the new password (etcd auth $etcd_auth, REST $rest, boot $boot)"
+  teardown_scope "$scope"
+}
+
+# The template's shape: etcd checks the password, the REST API enforces it.
+t_ha_returning_member_adopts_rotated_password() {
+  run_returning_member_case t_ha_returning_member_adopts_rotated_password \
+    "t-away-${PG_VERSION}" on enforced cluster-up
+}
+
+# A cluster created before the etcd root password: etcd accepts anyone, so
+# nothing there can vouch for the variable. The leader's roles still can.
+t_ha_returning_member_adopts_rotated_password_without_etcd_auth() {
+  run_returning_member_case t_ha_returning_member_adopts_rotated_password_without_etcd_auth \
+    "t-away-open-${PG_VERSION}" off enforced cluster-up
+}
+
+# The cluster does not answer when the member boots: it starts on the pinned
+# credentials and adopts the variable once the leader vouches for it.
+t_ha_returning_member_adopts_rotated_password_after_dcs_outage() {
+  run_returning_member_case t_ha_returning_member_adopts_rotated_password_after_dcs_outage \
+    "t-away-dcs-${PG_VERSION}" off sent dcs-down
+}
+
 # Seed $vol with a vanilla PostgreSQL data dir carrying the replication-slot
 # population a reverted HA root inherits: two Patroni member slots (physical,
 # reserved — what the leader holds for `postgres-2`/`postgres-3`), one physical
@@ -7756,7 +8100,345 @@ t_ha_start_order_etcd1_wiped_peers_up() {
   so_etcd1_wiped_case "${FUNCNAME[0]}" "t-so-e1up-${PG_VERSION}" 0
 }
 
+# ----- certificates ----------------------------------------------------------
+#
+# HAProxy and the TCP proxy forward bytes, so a client ends its TLS session at
+# a Postgres member and verifies the certificate init-ssl.sh issued there.
+# These tests dial a member by the names it is reached by (docker network
+# aliases stand in for the public proxy domain and for a name in front of the
+# member) from a second container that holds nothing but a copy of root.crt.
+
+HA_SSL_CERTS_DIR=/var/lib/postgresql/data/certs
+
+ha_ssl_ca_pem() { docker exec "$1" cat "$HA_SSL_CERTS_DIR/root.crt"; }
+ha_ssl_ca_fingerprint() {
+  docker exec "$1" openssl x509 -noout -fingerprint -sha256 -in "$HA_SSL_CERTS_DIR/root.crt" | cut -d= -f2
+}
+
+# ha_ssl_key_sig <container> <file>: "<curve or rsa> <signature algorithm>".
+ha_ssl_key_sig() {
+  docker exec "$1" openssl x509 -noout -text -in "$2" | awk '
+    /Public Key Algorithm: rsaEncryption/ { k = "rsa" }
+    /ASN1 OID:/ { k = $3 }
+    /Signature Algorithm:/ && !s { s = $3 }
+    END { print k, s }'
+}
+
+# ha_ssl_verify_full <host> <ca pem>: a client with only the CA, verifying
+# both the chain and the hostname it dialed. Prints psql's output.
+#
+# Patroni reports the leader before Postgres takes TCP connections again
+# (it restarts Postgres once after a boot to apply pending settings), so a
+# refused or not-yet-ready connection is retried; a TLS verdict never is.
+ha_ssl_verify_full() {
+  local host="$1" ca="$2" out attempt
+  for attempt in $(seq 1 30); do
+    out=$(docker run --rm --label "$HA_LABEL" --network "$NET" \
+      -e "CA_PEM=$ca" -e PGPASSWORD=test -e PGCONNECT_TIMEOUT=10 \
+      --entrypoint bash "$IMAGE" -c \
+      'printf "%s\n" "$CA_PEM" > /tmp/root.crt && psql "host='"$host"' user=postgres dbname=postgres sslmode=verify-full sslrootcert=/tmp/root.crt" -At -c "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"' 2>&1)
+    case "$out" in
+      *"Connection refused"*|*"the database system is"*|*"server closed the connection"*) sleep 2 ;;
+      *) break ;;
+    esac
+  done
+  echo "$out"
+}
+
+t_ha_ssl_member_certificate_names_and_keeps_ca() {
+  local t="${FUNCNAME[0]}"
+  local scope=t-hassl-${PG_VERSION}
+  local n="${scope}-pg-1" vol="${scope}-pg-1-vol"
+  local proxy_name="hopper.proxy.rlwy.net" edge_name="haproxy.railway.internal" edge2_name="edge2.railway.internal"
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  new_volume "$vol"
+  local aliases=(--network-alias "$proxy_name" --network-alias "$edge_name" --network-alias "$edge2_name")
+
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not become leader"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+
+  local ca fp out host
+  ca=$(ha_ssl_ca_pem "$n"); fp=$(ha_ssl_ca_fingerprint "$n")
+  # The member's own private domain, the public proxy, and the name in front.
+  for host in "$n" "$proxy_name" "$edge_name"; do
+    out=$(ha_ssl_verify_full "$host" "$ca")
+    if ! assert_eq "$out" "t" "sslmode=verify-full must connect when dialing $host"; then
+      ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+    fi
+  done
+  out=$(ha_ssl_verify_full "$edge2_name" "$ca")
+  if ! assert_contains "$out" "does not match host name" "a hostname outside the certificate must be refused"; then
+    ko "$t" ""; teardown_scope "$scope"; return
+  fi
+  # A server certificate marked as a CA is refused by strict verifiers (rustls).
+  out=$(docker exec "$n" openssl verify -x509_strict -purpose sslserver -CAfile "$HA_SSL_CERTS_DIR/root.crt" "$HA_SSL_CERTS_DIR/server.crt" 2>&1)
+  if ! assert_contains "$out" ": OK" "the chain must pass openssl's strict server verification"; then
+    ko "$t" ""; teardown_scope "$scope"; return
+  fi
+  # CNSA 1.0: P-384 keys, SHA-384 signatures, for the CA and the server.
+  local file
+  for file in root.crt server.crt; do
+    if ! assert_eq "$(ha_ssl_key_sig "$n" "$HA_SSL_CERTS_DIR/$file")" "secp384r1 ecdsa-with-SHA384" "a new $file must be P-384 / SHA-384"; then
+      ko "$t" ""; teardown_scope "$scope"; return
+    fi
+  done
+
+  # A restart that changes nothing keeps the certificate; one that changes
+  # the names re-issues it under the same CA.
+  local serial
+  serial=$(docker exec "$n" openssl x509 -noout -serial -in "$HA_SSL_CERTS_DIR/server.crt")
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not come back"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  if ! assert_eq "$(docker exec "$n" openssl x509 -noout -serial -in "$HA_SSL_CERTS_DIR/server.crt")" "$serial" "an unchanged member must keep its server certificate"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name,$edge2_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not come back with a new name"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  if ! assert_eq "$(ha_ssl_ca_fingerprint "$n")" "$fp" "a new hostname must not replace the CA clients pinned"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  out=$(ha_ssl_verify_full "$edge2_name" "$ca")
+  if ! assert_eq "$out" "t" "verify-full through the added name with the CA pinned before it existed"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+
+  # Volumes created before this change: a CA:TRUE server certificate for
+  # localhost only, and a CA that every renewal used to replace. The next
+  # boot must fix the certificate and keep that CA.
+  docker rm -f "$n" >/dev/null 2>&1 || true
+  docker run --rm --label "$HA_LABEL" -u root -v "$vol:/var/lib/postgresql/data" --entrypoint bash "$IMAGE" -c '
+    set -e; cd '"$HA_SSL_CERTS_DIR"'
+    for f in root.crt root.key server.crt server.key server.csr v3.ext; do : > "$f"; done
+    openssl req -new -x509 -days 820 -nodes -text -out root.crt -keyout root.key -subj "/CN=root-ca" 2>/dev/null
+    chmod og-rwx root.key
+    openssl req -new -nodes -text -out server.csr -keyout server.key -subj "/CN=localhost" 2>/dev/null
+    chown postgres:postgres server.key; chmod og-rwx server.key
+    printf "[v3_req]\nauthorityKeyIdentifier = keyid, issuer\nbasicConstraints = critical, CA:TRUE\nkeyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment\nsubjectAltName = DNS:localhost\n" > v3.ext
+    openssl x509 -req -in server.csr -extfile v3.ext -extensions v3_req -text -days 820 -CA root.crt -CAkey root.key -CAcreateserial -out server.crt 2>/dev/null
+    chown postgres:postgres server.crt' || { ko "$t" "could not write the legacy certificates"; teardown_scope "$scope"; return; }
+  ca=$(docker run --rm --label "$HA_LABEL" -u root -v "$vol:/var/lib/postgresql/data" --entrypoint cat "$IMAGE" "$HA_SSL_CERTS_DIR/root.crt")
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not boot on the legacy certificates"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  for host in "$n" "$proxy_name" "$edge_name"; do
+    out=$(ha_ssl_verify_full "$host" "$ca")
+    if ! assert_eq "$out" "t" "verify-full with the legacy CA a client already holds, dialing $host"; then
+      ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+    fi
+  done
+  if ! assert_eq "$(ha_ssl_key_sig "$n" "$HA_SSL_CERTS_DIR/server.crt")" "secp384r1 sha384WithRSAEncryption" "the re-issued server key must be P-384, signed SHA-384 by the RSA CA"; then
+    ko "$t" ""; teardown_scope "$scope"; return
+  fi
+
+  # The previous release: an RSA CA and an RSA server certificate that is
+  # otherwise current (CA:FALSE, every name). Only the key is wrong, and the
+  # next boot re-issues the server certificate alone, under the same CA.
+  fp=$(ha_ssl_ca_fingerprint "$n")
+  docker rm -f "$n" >/dev/null 2>&1 || true
+  docker run --rm --label "$HA_LABEL" -u root -v "$vol:/var/lib/postgresql/data" --entrypoint bash "$IMAGE" -c '
+    set -e; cd '"$HA_SSL_CERTS_DIR"'
+    sans=$(openssl x509 -noout -ext subjectAltName -in server.crt | tail -n +2 | tr -d " " | sed "s/IPAddress:/IP:/g")
+    openssl req -new -nodes -text -out server.csr -keyout server.key -subj "/CN=localhost" 2>/dev/null
+    chown postgres:postgres server.key; chmod og-rwx server.key
+    printf "[v3_req]\nauthorityKeyIdentifier = keyid, issuer\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\nsubjectAltName = %s\n" "$sans" > v3.ext
+    rm -f root.srl
+    openssl x509 -req -in server.csr -extfile v3.ext -extensions v3_req -text -days 820 -CA root.crt -CAkey root.key -CAcreateserial -out server.crt 2>/dev/null
+    chown postgres:postgres server.crt
+    openssl x509 -noout -text -in server.crt | grep -q rsaEncryption' || { ko "$t" "could not write the RSA server certificate"; teardown_scope "$scope"; return; }
+  run_patroni_node "$scope" "$etcd_hosts" "$n" "${aliases[@]}" \
+    -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name" -e "SSL_CERT_EXTRA_SANS=$edge_name"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not boot on the RSA server certificate"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  if ! assert_eq "$(ha_ssl_ca_fingerprint "$n")" "$fp" "re-issuing for the key must keep the CA"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  if ! assert_eq "$(ha_ssl_key_sig "$n" "$HA_SSL_CERTS_DIR/server.crt")" "secp384r1 sha384WithRSAEncryption" "an RSA server key must be re-issued as P-384"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  # The log line carries ANSI colour codes around the field name.
+  if ! docker logs "$n" 2>&1 | tr -d '\033' | sed 's/\[[0-9;]*m//g' | grep 'reason="key".*SSL server certificate issued\|SSL server certificate issued.*reason="key"' >/dev/null; then
+    ko "$t" "the renewal was not reported with reason key"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  out=$(ha_ssl_verify_full "$proxy_name" "$ca")
+  if ! assert_eq "$out" "t" "verify-full with the RSA CA a client already holds"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+
+  ok "$t"
+  teardown_scope "$scope"
+  docker volume rm "$vol" >/dev/null 2>&1 || true
+}
+
+# ha_ssl_group <container> [s_client args...]: the key exchange a client gets
+# from the member, dialed from inside its own container (its openssl is the
+# one that knows the hybrid group). Prints the group, or "refused". A refused
+# TCP connection is retried (Patroni restarts Postgres once after a boot); a
+# TLS verdict never is.
+ha_ssl_group() {
+  local n="$1" out attempt; shift
+  for attempt in $(seq 1 30); do
+    out=$(docker exec "$n" bash -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 "$@" </dev/null 2>&1' _ "$@" || true)
+    case "$out" in
+      *"onnection refused"*|*"connect:errno"*) sleep 2 ;;
+      *) break ;;
+    esac
+  done
+  if grep -F "Negotiated TLS1.3 group: " <<<"$out" >/dev/null; then
+    out=$(sed -n 's/^Negotiated TLS1.3 group: //p' <<<"$out" | head -1)
+    if [ "$out" = "<NULL>" ]; then echo refused; else echo "$out"; fi
+  elif grep -E "(Peer|Server) Temp Key: " <<<"$out" >/dev/null; then
+    sed -n -E 's/^(Peer|Server) Temp Key: (ECDH, )?([A-Za-z0-9]+),.*/\3/p' <<<"$out" | head -1
+  else
+    echo refused
+  fi
+}
+
+# A PostgreSQL 18+ member offers the hybrid post-quantum key exchange first
+# and keeps the classical groups for every client that lacks it; older
+# majors, which cannot take a group list, are left exactly as they were.
+t_ha_ssl_hybrid_key_exchange() {
+  local t="${FUNCNAME[0]}"
+  local scope=t-hapq-${PG_VERSION}
+  local n="${scope}-pg-1" vol="${scope}-pg-1-vol"
+  local hybrid=X25519MLKEM768 default="X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1" out
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  new_volume "$vol"
+
+  # boot [docker run args...]: (re)start the member and wait until it leads
+  # and Postgres answers.
+  boot() {
+    run_patroni_node "$scope" "$etcd_hosts" "$n" "$@"
+    wait_for_node_leader "$n" 240 && wait_for_pg_accepting "$n" 120
+  }
+  give_up() { ko "$t" "$1"; fail_dump "$t" "$n"; teardown_scope "$scope"; }
+
+  boot || { give_up "member did not become leader"; return; }
+
+  if [ "$PG_VERSION" -lt 18 ]; then
+    # ssl_ecdh_curve takes one elliptic curve: nothing to configure, and a
+    # stray SSL_GROUPS must not reach a server that does not know the name.
+    boot -e "SSL_GROUPS=$default" || { give_up "member did not come back with SSL_GROUPS set"; return; }
+    out=$(docker exec "$n" sh -c 'grep -rl ssl_groups /etc/patroni/ 2>/dev/null | wc -l' | tr -d ' ')
+    assert_eq "$out" "0" "PostgreSQL $PG_VERSION has no ssl_groups; patroni.yml must not carry one" || { give_up ""; return; }
+    out=$(ha_ssl_group "$n")
+    assert_eq "$out" "prime256v1" "PostgreSQL $PG_VERSION keeps its classical key exchange" || { give_up ""; return; }
+    # One curve is opt-in: SSL_GROUPS=secp384r1 (CNSA 1.0) becomes
+    # ssl_ecdh_curve, and a client without P-384 is then refused.
+    boot -e "SSL_GROUPS=secp384r1" || { give_up "member did not come back with SSL_GROUPS=secp384r1"; return; }
+    out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_ecdh_curve")
+    assert_eq "$out" "secp384r1" "SSL_GROUPS with one curve must set ssl_ecdh_curve" || { give_up ""; return; }
+    out=$(ha_ssl_group "$n")
+    assert_eq "$out" "secp384r1" "a default client must get P-384" || { give_up ""; return; }
+    out=$(ha_ssl_group "$n" -groups X25519:prime256v1)
+    assert_eq "$out" "refused" "a client without P-384 is refused, which is why this is opt-in" || { give_up ""; return; }
+    # ssl_ecdh_curve takes an elliptic curve by its OpenSSL short name, and
+    # Postgres refuses to start on anything else. A TLS group that is not
+    # one, or another spelling of one, is dropped with a warning.
+    local bad
+    for bad in X25519 X25519MLKEM768 P-384; do
+      boot -e "SSL_GROUPS=$bad" || { give_up "SSL_GROUPS=$bad stopped the member"; return; }
+      out=$(docker exec "$n" sh -c 'grep -c ssl_ecdh_curve /etc/patroni/patroni.yml' | tr -d ' ')
+      assert_eq "$out" "0" "SSL_GROUPS=$bad must not reach patroni.yml" || { give_up ""; return; }
+      out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_ecdh_curve")
+      assert_eq "$out" "prime256v1" "SSL_GROUPS=$bad must leave ssl_ecdh_curve alone" || { give_up ""; return; }
+    done
+    ok "$t"; teardown_scope "$scope"; docker volume rm "$vol" >/dev/null 2>&1 || true
+    return
+  fi
+
+  # A new member: the hybrid group for a client that knows it, including one
+  # whose first key share is classical; the old groups for the rest.
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a member must offer the hybrid group first" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups "$hybrid")
+  assert_eq "$out" "$hybrid" "a client offering only the hybrid group must connect" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups "*X25519:$hybrid")
+  assert_eq "$out" "$hybrid" "a client that supports the hybrid group must get it even when its key share is X25519" || { give_up ""; return; }
+  # CNSA: the P-384 / ML-KEM-1024 hybrid, and P-384 for a classical client.
+  out=$(ha_ssl_group "$n" -groups SecP384r1MLKEM1024)
+  assert_eq "$out" "SecP384r1MLKEM1024" "a CNSA 2.0 client must get P-384 + ML-KEM-1024" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups secp384r1)
+  assert_eq "$out" "secp384r1" "a CNSA 1.0 client must get P-384" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups X25519)
+  assert_eq "$out" "X25519" "a client without the hybrid group must keep X25519" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups prime256v1)
+  assert_eq "$out" "prime256v1" "a client with only P-256 must still connect" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -tls1_2)
+  assert_eq "$out" "X25519" "a TLS 1.2 client must still connect" || { give_up ""; return; }
+
+  # SSL_GROUPS replaces the list, here back to the classical groups.
+  boot -e "SSL_GROUPS=X25519:prime256v1" || { give_up "member did not come back with SSL_GROUPS"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "X25519:prime256v1" "SSL_GROUPS must replace the list" || { give_up ""; return; }
+  out=$(ha_ssl_group "$n" -groups "$hybrid")
+  assert_eq "$out" "refused" "with the hybrid group removed, a hybrid-only client must be refused" || { give_up ""; return; }
+
+  # Postgres refuses to start on a list its OpenSSL rejects, so a bad value
+  # is dropped with a warning and the default takes its place.
+  boot -e "SSL_GROUPS=NOPE768:X25519" || { give_up "a bad SSL_GROUPS stopped the member"; return; }
+  logs_match "$n" "ignoring SSL_GROUPS" || { give_up "no warning for the bad SSL_GROUPS"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a bad SSL_GROUPS must fall back to the default" || { give_up ""; return; }
+
+  # OpenSSL takes "?name" (skip if unknown) and "-name" (remove), and either
+  # can leave no group: Postgres would start and fail every handshake. Both
+  # are dropped like a bad value.
+  local bad
+  for bad in "?NOPE768" "X25519:-X25519"; do
+    boot -e "SSL_GROUPS=$bad" || { give_up "SSL_GROUPS=$bad stopped the member"; return; }
+    out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+    assert_eq "$out" "$default" "SSL_GROUPS=$bad must fall back to the default" || { give_up ""; return; }
+    out=$(ha_ssl_group "$n")
+    assert_eq "$out" "$hybrid" "with SSL_GROUPS=$bad a client must still connect" || { give_up ""; return; }
+  done
+
+  # A member that boots while etcd does not answer cannot read DCS. It must
+  # still offer the hybrid groups: left to the Postgres default it would
+  # refuse a hybrid-only or P-384-only client until its next restart.
+  local e
+  for e in 1 2 3; do docker stop "${scope}-etcd-$e" >/dev/null; done
+  run_patroni_node "$scope" "$etcd_hosts" "$n"
+  for e in $(seq 1 45); do logs_match "$n" "etcd did not answer; this member" && break; sleep 2; done
+  for e in 1 2 3; do docker start "${scope}-etcd-$e" >/dev/null; done
+  wait_for_node_leader "$n" 300 && wait_for_pg_accepting "$n" 120 || { give_up "member did not come back once etcd answered again"; return; }
+  logs_match "$n" "etcd did not answer; this member" || { give_up "the member read DCS; the etcd outage did not take"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a member that booted without etcd must still offer the hybrid groups" || { give_up ""; return; }
+
+  # A list set for the whole cluster in DCS is the operator's: from the
+  # member's next boot it applies, and the image renders nothing over it.
+  docker exec "$n" patronictl -c /etc/patroni/patroni.yml edit-config --force -p "ssl_groups=prime256v1" >/dev/null 2>&1 \
+    || { give_up "patronictl edit-config failed"; return; }
+  boot || { give_up "member did not come back after the DCS edit"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "prime256v1" "an ssl_groups set in DCS must apply after the member's next boot" || { give_up ""; return; }
+  out=$(docker exec "$n" sh -c 'grep -c ssl_groups /etc/patroni/patroni.yml' | tr -d ' ')
+  assert_eq "$out" "0" "a member must not render ssl_groups over a DCS list" || { give_up ""; return; }
+  # SSL_GROUPS on the member still wins over DCS.
+  boot -e "SSL_GROUPS=X25519" || { give_up "member did not come back with SSL_GROUPS over DCS"; return; }
+  out=$(docker exec -u postgres "$n" psql -tAc "SHOW ssl_groups")
+  assert_eq "$out" "X25519" "SSL_GROUPS on the member must win over DCS" || { give_up ""; return; }
+
+  ok "$t"
+  teardown_scope "$scope"
+  docker volume rm "$vol" >/dev/null 2>&1 || true
+}
+
 ALL_TESTS=(
+  t_ha_ssl_member_certificate_names_and_keeps_ca
+  t_ha_ssl_hybrid_key_exchange
   t_ha_half_stanza_preserves_path_across_failover
   t_standalone_half_stanza_takes_new_full
   t_standalone_invalid_repo_marker_is_rederived
@@ -7775,6 +8457,8 @@ ALL_TESTS=(
   t_ha_replica_watcher_no_op
   t_ha_track_commit_timestamp_seeded
   t_ha_pgaudit_preloaded_by_image
+  t_ha_postgis_on_replicas
+  t_ha_mixed_image_preload
   t_ha_per_cluster_path_marker
   t_ha_recovery_source_conf_isolation
   # PR #78: replica re-seed from the S3 archive instead of the live leader
@@ -7859,6 +8543,10 @@ ALL_TESTS=(
   t_ha_password_edit_stops_member_with_guidance
   t_ha_password_edit_stops_member_rest_only
   t_ha_scale_up_joins_authenticated_cluster
+  # a member away during a password rotation comes back on the new password
+  t_ha_returning_member_adopts_rotated_password
+  t_ha_returning_member_adopts_rotated_password_without_etcd_auth
+  t_ha_returning_member_adopts_rotated_password_after_dcs_outage
   # fresh-cluster start ordering, with the production template's variables
   # (etcd-1-only ETCD_INITIAL_CLUSTER, PATRONI_WAIT_FOR_LEADER on 2/3): any
   # start order forms one cluster led by postgres-1, which alone runs initdb
