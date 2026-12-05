@@ -24,13 +24,13 @@ jobs:
 
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build postgres-patroni image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./postgres-patroni/Dockerfile
@@ -43,7 +43,7 @@ jobs:
           cache-to: type=gha,scope=patroni-pg${{ matrix.pg_version }},mode=max
 
       - name: Build etcd image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./etcd/Dockerfile
@@ -85,9 +85,131 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-ha-logs-pg${{ matrix.pg_version }}
+          path: failure-artifacts
+          retention-days: 14
+
+  # The full suite runs on 17 only, and the hybrid post-quantum key exchange
+  # exists from PostgreSQL 18: on 17 its test checks only that nothing
+  # changes. This job runs that one test on a real 18 image.
+  e2e-pg18-key-exchange:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build postgres-patroni image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./postgres-patroni/Dockerfile
+          build-args: |
+            POSTGRES_VERSION=18
+          platforms: linux/amd64
+          tags: postgres-ha-pitr:18
+          load: true
+          cache-from: type=gha,scope=patroni-pg18
+          cache-to: type=gha,scope=patroni-pg18,mode=max
+
+      - name: Build etcd image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./etcd/Dockerfile
+          platforms: linux/amd64
+          tags: postgres-ha-etcd-test:latest
+          load: true
+          cache-from: type=gha,scope=etcd
+          cache-to: type=gha,scope=etcd,mode=max
+
+      - name: Run the key exchange test
+        shell: bash
+        env:
+          PG_VERSION: "18"
+          E2E_SKIP_BUILD: "1"
+        run: |
+          ./test/e2e-ha.sh t_ha_ssl_hybrid_key_exchange 2>&1 | tee e2e-ha-pg18-key-exchange.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Collect failure diagnostics
+        if: failure()
+        run: |
+          mkdir -p failure-artifacts
+          mv e2e-ha-pg18-key-exchange.log failure-artifacts/ 2>/dev/null || true
+          docker ps -a > failure-artifacts/docker-ps.txt 2>&1 || true
+          for c in $(docker ps -aq --filter "label=postgres-ha-e2e=1"); do
+            name=$(docker inspect -f '{{.Name}}' "$c" | sed 's|^/||')
+            docker logs --tail 200 "$c" > "failure-artifacts/container-${name}.log" 2>&1 || true
+          done
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-ha-logs-pg18-key-exchange
+          path: failure-artifacts
+          retention-days: 14
+
+  # Standalone mode (PATRONI_ENABLED unset) against the standalone Postgres
+  # image's own suite, moved here from postgres-ssl. Tests standalone mode
+  # does not meet yet are listed in PENDING_TESTS inside the harness and
+  # skipped; everything else must pass.
+  e2e-standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build postgres-patroni image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./postgres-patroni/Dockerfile
+          build-args: |
+            POSTGRES_VERSION=17
+          platforms: linux/amd64
+          tags: postgres-ha-standalone-e2e:17
+          load: true
+          cache-from: type=gha,scope=patroni-pg17
+          cache-to: type=gha,scope=patroni-pg17,mode=max
+
+      - name: Run the standalone suite
+        shell: bash
+        env:
+          PG_VERSION: "17"
+          E2E_SKIP_BUILD: "1"
+        run: |
+          ./test/e2e-standalone.sh 2>&1 | tee e2e-standalone-pg17.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Collect failure diagnostics
+        if: failure()
+        run: |
+          mkdir -p failure-artifacts
+          mv e2e-standalone-pg17.log failure-artifacts/ 2>/dev/null || true
+          docker ps -a > failure-artifacts/docker-ps.txt 2>&1 || true
+          for c in $(docker ps -aq --filter "label=postgres-ha-standalone-e2e=1"); do
+            name=$(docker inspect -f '{{.Name}}' "$c" | sed 's|^/||')
+            docker logs --tail 200 "$c" > "failure-artifacts/container-${name}.log" 2>&1 || true
+          done
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-standalone-logs-pg17
           path: failure-artifacts
           retention-days: 14
 
@@ -113,13 +235,13 @@ jobs:
 
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build postgres-patroni image (target major)
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./postgres-patroni/Dockerfile
@@ -132,7 +254,7 @@ jobs:
           cache-to: type=gha,scope=patroni-pg${{ matrix.pg_version }},mode=max
 
       - name: Build postgres-patroni image (source major)
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./postgres-patroni/Dockerfile
@@ -145,7 +267,7 @@ jobs:
           cache-to: type=gha,scope=patroni-pg${{ matrix.from_version }},mode=max
 
       - name: Build postgres-patroni image (chain source major)
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./postgres-patroni/Dockerfile
@@ -158,7 +280,7 @@ jobs:
           cache-to: type=gha,scope=patroni-pg${{ matrix.chain_from_version }},mode=max
 
       - name: Build etcd image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./etcd/Dockerfile
@@ -195,7 +317,7 @@ jobs:
 
       - name: Upload failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-ha-major-upgrade-logs-pg${{ matrix.pg_version }}
           path: failure-artifacts

@@ -19,6 +19,7 @@ use postgres_patroni::patroni::etcd_preflight::{
     etcd_password_source_variable, probe_etcd_credential, rejection_message, EtcdAuthProbe,
     REJECTION_PREFIX,
 };
+use postgres_patroni::patroni::preload;
 use postgres_patroni::patroni::rest_preflight::{
     divergence_message, rest_credential_diverges, DIVERGENCE_PREFIX,
 };
@@ -2000,6 +2001,21 @@ async fn async_main() -> Result<()> {
         info!("Adopted cluster has wal_level=logical; preserving it in Patroni bootstrap config");
     }
 
+    // The cluster's DCS config, read once for the two local parameters below.
+    let dcs = preload::read_dcs_config(&config).await;
+
+    // This member's own preload list (DCS list + image libraries), rendered
+    // locally so DCS never names a library an older member's image lacks.
+    config.member_preload_libraries = preload::resolve_member_preload(&dcs);
+
+    // The key exchange this member offers: the hybrid post-quantum groups
+    // first on PostgreSQL 18+, when the image's OpenSSL has them and neither
+    // SSL_GROUPS nor DCS says otherwise.
+    config.ssl_groups = postgres_patroni::ssl_groups_from_env(&dcs.parameter("ssl_groups"));
+    if let Some((setting, value)) = &config.ssl_groups {
+        info!(setting, value = %value, "TLS key exchange for this member");
+    }
+
     // Generate and write Patroni config
     let patroni_config = generate_patroni_config(&config, wal_level);
     fs::create_dir_all("/etc/patroni").context("Failed to create /etc/patroni directory")?;
@@ -2516,6 +2532,8 @@ mod tests {
             wait_for_leader: false,
             synchronous_mode: false,
             failsafe_mode: true,
+            member_preload_libraries: None,
+            ssl_groups: None,
             wal_archive_bucket: None,
             wal_recover_from_bucket: None,
             pitr_target_time: None,

@@ -150,6 +150,16 @@ pub struct Config {
     /// after a leader lock update has already failed, so it changes nothing
     /// while etcd is healthy.
     pub failsafe_mode: bool,
+    /// This member's own `shared_preload_libraries` (patroni.yml local
+    /// parameters, which win over DCS): the DCS list read at boot plus the
+    /// image libraries. `None` renders nothing. See `preload.rs`.
+    pub member_preload_libraries: Option<String>,
+    /// This member's key exchange setting (patroni.yml local parameters),
+    /// as `(parameter, value)`: `ssl_groups` with the hybrid post-quantum
+    /// groups first on PostgreSQL 18+, or `ssl_ecdh_curve` when an older
+    /// member's `SSL_GROUPS` names one curve. `None` renders nothing. See
+    /// `ssl::choose_ssl_groups`.
+    pub ssl_groups: Option<(&'static str, String)>,
     /// This cluster's own archive bucket. Tool-agnostic name read from
     /// `WAL_ARCHIVE_BUCKET`; patroni-runner translates it (and the matching
     /// `WAL_ARCHIVE_KEY` / `_SECRET` / `_REGION` / `_ENDPOINT` / `_PATH`)
@@ -728,6 +738,10 @@ impl Config {
             wait_for_leader: bool::env_parse("PATRONI_WAIT_FOR_LEADER", false),
             synchronous_mode: bool::env_parse("PATRONI_SYNCHRONOUS_MODE", false),
             failsafe_mode: bool::env_parse("PATRONI_FAILSAFE_MODE", true),
+            // Resolved by the runner from DCS right before patroni.yml is written.
+            member_preload_libraries: None,
+            // Resolved by the runner, which asks the image's OpenSSL.
+            ssl_groups: None,
             wal_archive_bucket,
             wal_recover_from_bucket: env::var("WAL_RECOVER_FROM_BUCKET")
                 .ok()
