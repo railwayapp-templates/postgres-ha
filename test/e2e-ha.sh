@@ -1205,13 +1205,13 @@ t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
       return
     fi
     if [ "$mode" = heuristic ]; then
-      if ! docker logs "$leader" 2>&1 | grep -qF "$line"; then
+      if ! grep -qF "$line" <<<"$(docker logs "$leader" 2>&1)"; then
         ko "$t" "watcher did not switch to --start-fast for checkpoint_timeout=20min"
         fail_dump "$t" "$leader"
         teardown_scope "$scope"
         return
       fi
-    elif docker logs "$leader" 2>&1 | grep -qF "backup start: a spread checkpoint"; then
+    elif grep -qF "backup start: a spread checkpoint" <<<"$(docker logs "$leader" 2>&1)"; then
       ko "$t" "watcher overrode an explicit PGBACKREST_START_FAST"
       fail_dump "$t" "$leader"
       teardown_scope "$scope"
