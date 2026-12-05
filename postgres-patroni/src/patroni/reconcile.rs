@@ -40,6 +40,11 @@
 //! 3-simultaneous-restart cluster flap. The dashboard PITR enable/disable
 //! flow owns the rolling-restart choreography. This reconcile only ensures
 //! DCS cannot drift from env-var intent.
+//!
+//! The image preload list (`shared_preload_libraries`) is NOT reconciled
+//! into DCS: each member renders it into its own patroni.yml (see
+//! `preload.rs`), because a member on an older image must never be told to
+//! load a library its image lacks.
 
 use super::Config;
 use anyhow::{Context, Result};

@@ -19,15 +19,25 @@
 //! mode 0600, owned by postgres like everything else in PGDATA) and, on every
 //! later boot of a volume that carries a cluster, they override whatever the
 //! variables say — with a loud warning and a telemetry event, so the drift is
-//! visible. A fresh volume (first boot, conversion, scale-up) takes the
-//! variables as-is, exactly as before.
+//! visible. A fresh volume (first boot, scale-up) takes the variables as-is,
+//! exactly as before. A volume adopted from vanilla data
+//! (`PATRONI_ADOPT_EXISTING_DATA=true`) is a cluster from the boot that adopts
+//! it: Patroni never bootstraps it, so `post_bootstrap` never pins it, and the
+//! runner adopts the variables as its pin on that same boot instead.
 //!
-//! The pin lives inside PGDATA on purpose: `pg_basebackup` and pgBackRest copy
-//! it into clones and backups, so a replica seeded from a pinned leader boots
-//! coherent with it (the same reason the forced-archive-GUCs sentinel lives
-//! there). Existing clusters that predate the pin adopt their current
-//! variables as the pin on the first boot of this image — at that point the
-//! variables are, by construction, the credentials the cluster runs with.
+//! The pin lives inside PGDATA on purpose: `pg_basebackup` copies it into
+//! clones, so a replica seeded from a pinned leader boots coherent with it
+//! (the same reason the forced-archive-GUCs sentinel lives there). pgBackRest
+//! backups do not carry it, nor the rotation journal: both are excluded from
+//! the backup set (see `wal_archive::build_pgbackrest_conf`), so no backup
+//! holds the cluster's passwords in plaintext and a re-seed from the archive
+//! cannot bring back a pin from before a rotation. A replica re-seeded that
+//! way gets its pin from the volume's copy instead (the replica restore
+//! wrapper materializes [`CREDENTIAL_PIN_COPY_FILE`] into PGDATA after a
+//! successful restore). Existing clusters that predate the pin adopt their
+//! current variables as the pin on the first boot of this image — at that
+//! point the variables are, by construction, the credentials the cluster runs
+//! with.
 //!
 //! Break-glass: `PATRONI_CREDENTIALS_FROM_ENV=true` makes the variables win
 //! for that boot and re-pins them — for an operator who has ALREADY rotated
@@ -44,6 +54,24 @@ use super::config::Config;
 
 /// File inside PGDATA holding the pinned credentials.
 pub const CREDENTIAL_PIN_FILE: &str = ".railway_credentials";
+
+/// File inside PGDATA holding a staged rotation's journal, written by the
+/// rotation's `prepare` step and removed by its `verify`.
+pub const ROTATION_JOURNAL_FILE: &str = ".railway_rotation";
+
+/// The volume's copy of the pin, at the volume root, outside PGDATA. A
+/// reinitialize (and the runner's incomplete-clone wipe) empties PGDATA, and
+/// with it the pin and a staged rotation's journal; the copies survive it, so
+/// a member that boots on an empty PGDATA still knows what it was pinned to.
+/// Written wherever PGDATA's pin and journal are written, best-effort: the
+/// copy is a fallback, never the pin. On the legacy layout (PGDATA is the
+/// volume root) the copies would live inside PGDATA and go with it, so none
+/// are kept there.
+pub const CREDENTIAL_PIN_COPY_FILE: &str = ".railway_credentials.volume";
+/// The volume's copy of a staged rotation's journal (`$PGDATA/.railway_rotation`,
+/// written by the rotation's `prepare` step, removed by its `verify`); see
+/// [`CREDENTIAL_PIN_COPY_FILE`].
+pub const ROTATION_JOURNAL_COPY_FILE: &str = ".railway_rotation.volume";
 
 /// Env knob: when "true", the variables win this boot and are re-pinned.
 pub const CREDENTIALS_FROM_ENV_VAR: &str = "PATRONI_CREDENTIALS_FROM_ENV";
@@ -90,6 +118,92 @@ pub fn pin_path(data_dir: &str) -> String {
     format!("{data_dir}/{CREDENTIAL_PIN_FILE}")
 }
 
+pub fn pin_copy_path(volume_root: &str) -> String {
+    format!("{volume_root}/{CREDENTIAL_PIN_COPY_FILE}")
+}
+
+pub fn journal_copy_path(volume_root: &str) -> String {
+    format!("{volume_root}/{ROTATION_JOURNAL_COPY_FILE}")
+}
+
+/// Whether this volume keeps copies: only when PGDATA is a subdirectory of the
+/// volume root, so a wipe of PGDATA leaves them in place.
+fn keeps_copies(data_dir: &str, volume_root: &str) -> bool {
+    data_dir.trim_end_matches('/') != volume_root.trim_end_matches('/')
+}
+
+/// The volume's copy of the pin, or None.
+pub fn read_credential_pin_copy(volume_root: &str) -> Option<PinnedCredentials> {
+    let content = std::fs::read_to_string(pin_copy_path(volume_root)).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+/// Make the volume's copy of the pin equal to `pin`, when it is not already.
+/// Best-effort: a failure is logged and the next call tries again.
+pub fn sync_credential_pin_copy(data_dir: &str, volume_root: &str, pin: &PinnedCredentials) {
+    if !keeps_copies(data_dir, volume_root)
+        || read_credential_pin_copy(volume_root).as_ref() == Some(pin)
+    {
+        return;
+    }
+    let written = serde_json::to_string_pretty(pin)
+        .context("serialize credential pin")
+        .and_then(|json| write_private(&pin_copy_path(volume_root), json.as_bytes()));
+    if let Err(e) = written {
+        warn!(error = %e, volume_root, "could not write the volume's copy of the credential pin");
+    }
+}
+
+/// Which file a boot took its pin from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinSource {
+    /// PGDATA's own pin.
+    Pgdata,
+    /// PGDATA has no pin (wiped, or a clone still in progress): the volume's copy.
+    VolumeCopy,
+}
+
+/// The pin a boot reconciles against: PGDATA's own when it has one, else the
+/// volume's copy. None when neither exists (a fresh volume).
+pub fn pin_for_boot(data_dir: &str, volume_root: &str) -> Option<(PinnedCredentials, PinSource)> {
+    if let Some(pin) = read_credential_pin(data_dir) {
+        return Some((pin, PinSource::Pgdata));
+    }
+    if !keeps_copies(data_dir, volume_root) {
+        return None;
+    }
+    read_credential_pin_copy(volume_root).map(|pin| (pin, PinSource::VolumeCopy))
+}
+
+/// The volume's copy of a staged rotation's journal, or None.
+pub fn read_rotation_journal_copy(data_dir: &str, volume_root: &str) -> Option<Vec<u8>> {
+    if !keeps_copies(data_dir, volume_root) {
+        return None;
+    }
+    std::fs::read(journal_copy_path(volume_root)).ok()
+}
+
+/// Write the volume's copy of a staged rotation's journal. Best-effort.
+pub fn write_rotation_journal_copy(data_dir: &str, volume_root: &str, body: &[u8]) {
+    if !keeps_copies(data_dir, volume_root) {
+        return;
+    }
+    if let Err(e) = write_private(&journal_copy_path(volume_root), body) {
+        warn!(error = %e, volume_root, "could not write the volume's copy of the rotation journal");
+    }
+}
+
+/// Remove the volume's copy of a rotation's journal. Best-effort.
+pub fn remove_rotation_journal_copy(volume_root: &str) {
+    match std::fs::remove_file(journal_copy_path(volume_root)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            warn!(error = %e, volume_root, "could not remove the volume's copy of the rotation journal")
+        }
+    }
+}
+
 /// The pinned credentials on this volume, or None on a fresh volume. An
 /// unreadable or unparseable pin is logged and treated as absent — the
 /// variables then apply, which is the pre-pin behaviour, never a crash.
@@ -114,9 +228,14 @@ pub fn read_credential_pin(data_dir: &str) -> Option<PinnedCredentials> {
 
 /// Persist the pin atomically (temp file + rename), mode 0600.
 pub fn write_credential_pin(data_dir: &str, creds: &PinnedCredentials) -> Result<()> {
-    let path = pin_path(data_dir);
-    let tmp = format!("{path}.tmp");
     let json = serde_json::to_string_pretty(creds).context("serialize credential pin")?;
+    write_private(&pin_path(data_dir), json.as_bytes())
+}
+
+/// Write `body` to `path` atomically (temp file + rename), mode 0600, and
+/// fsync the directory so the rename is durable.
+fn write_private(path: &str, body: &[u8]) -> Result<()> {
+    let tmp = format!("{path}.tmp");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -124,12 +243,15 @@ pub fn write_credential_pin(data_dir: &str, creds: &PinnedCredentials) -> Result
         .mode(0o600)
         .open(&tmp)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(json.as_bytes())?;
+    file.write_all(body)?;
     file.sync_all()?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("chmod {tmp}"))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("rename {tmp} -> {path}"))?;
-    std::fs::File::open(data_dir)?.sync_all()?;
+    std::fs::rename(&tmp, path).with_context(|| format!("rename {tmp} -> {path}"))?;
+    let dir = std::path::Path::new(path)
+        .parent()
+        .context("path without a parent")?;
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -143,9 +265,10 @@ pub fn credentials_from_env_requested() -> bool {
 
 /// Reconcile `config`'s passwords with the pin on this volume. See the module
 /// doc for the contract. `has_cluster_data` is the runner's "pg_control +
-/// bootstrap marker" test — a volume that carries a Patroni-bootstrapped
-/// cluster, as opposed to an empty volume or stale data about to be cloned
-/// over. `credentials_from_env` is [`credentials_from_env_requested`].
+/// bootstrap marker (written earlier, or by this boot's adoption)" test — a
+/// volume that carries a Patroni-managed cluster, as opposed to an empty
+/// volume or stale data about to be cloned over. `credentials_from_env` is
+/// [`credentials_from_env_requested`].
 pub fn apply_credential_pin(
     config: &mut Config,
     has_cluster_data: bool,
@@ -347,6 +470,8 @@ mod tests {
             wait_for_leader: false,
             synchronous_mode: false,
             failsafe_mode: true,
+            member_preload_libraries: None,
+            ssl_groups: None,
             wal_archive_bucket: None,
             wal_recover_from_bucket: None,
             pitr_target_time: None,
@@ -378,6 +503,97 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    fn pin_of(password: &str) -> PinnedCredentials {
+        PinnedCredentials {
+            superuser_pass: password.into(),
+            repl_pass: password.into(),
+            app_pass: password.into(),
+        }
+    }
+
+    #[test]
+    fn the_volume_copies_follow_the_pin_and_the_journal_outside_pgdata() {
+        let volume = tempdir().unwrap();
+        let root = volume.path().to_str().unwrap();
+        let pgdata = format!("{root}/pgdata");
+        std::fs::create_dir(&pgdata).unwrap();
+
+        assert_eq!(read_credential_pin_copy(root), None);
+        sync_credential_pin_copy(&pgdata, root, &pin_of("one"));
+        assert_eq!(read_credential_pin_copy(root), Some(pin_of("one")));
+        let mode = std::fs::metadata(pin_copy_path(root))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        sync_credential_pin_copy(&pgdata, root, &pin_of("two"));
+        assert_eq!(read_credential_pin_copy(root), Some(pin_of("two")));
+
+        write_rotation_journal_copy(&pgdata, root, b"{\"newPassword\":\"n\"}");
+        assert_eq!(
+            std::fs::read(journal_copy_path(root)).unwrap(),
+            b"{\"newPassword\":\"n\"}"
+        );
+        // A wipe of PGDATA leaves both copies in place.
+        std::fs::remove_dir_all(&pgdata).unwrap();
+        assert_eq!(read_credential_pin_copy(root), Some(pin_of("two")));
+        assert!(std::path::Path::new(&journal_copy_path(root)).exists());
+        // verify removes the journal's copy; removing twice is fine.
+        remove_rotation_journal_copy(root);
+        remove_rotation_journal_copy(root);
+        assert!(!std::path::Path::new(&journal_copy_path(root)).exists());
+    }
+
+    #[test]
+    fn a_boot_on_a_wiped_pgdata_takes_the_volume_copy() {
+        let volume = tempdir().unwrap();
+        let root = volume.path().to_str().unwrap();
+        let pgdata = format!("{root}/pgdata");
+        std::fs::create_dir(&pgdata).unwrap();
+        assert_eq!(pin_for_boot(&pgdata, root), None);
+
+        write_credential_pin(&pgdata, &pin_of("one")).unwrap();
+        sync_credential_pin_copy(&pgdata, root, &pin_of("one"));
+        write_rotation_journal_copy(&pgdata, root, b"{}");
+        assert_eq!(
+            pin_for_boot(&pgdata, root),
+            Some((pin_of("one"), PinSource::Pgdata))
+        );
+        // A clone brought a newer pin: PGDATA wins over the copy.
+        write_credential_pin(&pgdata, &pin_of("two")).unwrap();
+        assert_eq!(
+            pin_for_boot(&pgdata, root),
+            Some((pin_of("two"), PinSource::Pgdata))
+        );
+        // The reinitialize emptied PGDATA: the copies are what the boot has.
+        for entry in std::fs::read_dir(&pgdata).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        assert_eq!(
+            pin_for_boot(&pgdata, root),
+            Some((pin_of("one"), PinSource::VolumeCopy))
+        );
+        assert_eq!(
+            read_rotation_journal_copy(&pgdata, root).as_deref(),
+            Some(&b"{}"[..])
+        );
+        // The legacy layout has no copies to fall back on.
+        assert_eq!(pin_for_boot(root, root).map(|(_, s)| s), None);
+        assert_eq!(read_rotation_journal_copy(root, root), None);
+    }
+
+    #[test]
+    fn the_legacy_layout_keeps_no_copies() {
+        // PGDATA is the volume root: a wipe removes the copies with it, so
+        // writing them would only put files into the directory a clone needs empty.
+        let volume = tempdir().unwrap();
+        let root = volume.path().to_str().unwrap();
+        sync_credential_pin_copy(root, root, &pin_of("one"));
+        write_rotation_journal_copy(root, root, b"{}");
+        assert!(!std::path::Path::new(&pin_copy_path(root)).exists());
+        assert!(!std::path::Path::new(&journal_copy_path(root)).exists());
     }
 
     #[test]
@@ -433,6 +649,29 @@ mod tests {
         assert_eq!(config.repl_pass, "repl-active");
         assert_eq!(config.app_pass, "app-active");
         assert_eq!(read_credential_pin(data_dir), Some(pinned));
+    }
+
+    #[test]
+    fn volume_adopted_this_boot_pins_the_variables_before_patroni_starts() {
+        // PATRONI_ADOPT_EXISTING_DATA=true over vanilla data: the runner just
+        // wrote the bootstrap marker, Patroni will adopt (not bootstrap) the
+        // data, and post_bootstrap will never run — so the pin has to come
+        // from this call, on this boot, or the converted cluster and every
+        // replica cloned from it run unpinned until a restart.
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().to_str().unwrap();
+        let mut config = config_at(data_dir);
+        config.adopt_existing_data = true;
+        assert_eq!(read_credential_pin(data_dir), None);
+        assert_eq!(
+            apply_credential_pin(&mut config, true, false, &telemetry()),
+            PinOutcome::Adopted
+        );
+        let pinned = read_credential_pin(data_dir).expect("pin written on the adopting boot");
+        assert_eq!(pinned, PinnedCredentials::from_config(&config));
+        assert_eq!(pinned.superuser_pass, "su-env");
+        assert_eq!(pinned.repl_pass, "repl-env");
+        assert_eq!(pinned.app_pass, "app-env");
     }
 
     #[test]

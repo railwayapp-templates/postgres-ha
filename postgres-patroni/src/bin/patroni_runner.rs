@@ -11,12 +11,15 @@ use nix::sys::stat::{umask, Mode};
 use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::{ForkResult, Pid};
 use postgres_patroni::bootstrap::{reconcile_pg_stat_statements, refresh_collation_versions};
-use postgres_patroni::health_server::{self, HealthServerConfig};
+use postgres_patroni::health_server::{self, HealthServerConfig, UnadoptedVariable};
 use postgres_patroni::major_upgrade;
+use postgres_patroni::patroni::cluster_proof::{ask_leader, Cluster, LeaderAnswer};
+use postgres_patroni::patroni::etcd_kv::{etcd_gateway_token, etcd_range};
 use postgres_patroni::patroni::etcd_preflight::{
     etcd_password_source_variable, probe_etcd_credential, rejection_message, EtcdAuthProbe,
     REJECTION_PREFIX,
 };
+use postgres_patroni::patroni::preload;
 use postgres_patroni::patroni::rest_preflight::{
     divergence_message, rest_credential_diverges, DIVERGENCE_PREFIX,
 };
@@ -24,7 +27,7 @@ use postgres_patroni::patroni::{
     apply_credential_pin, credential_drift, credentials_from_env_requested,
     generate_patroni_config, reconcile_pgbackrest_archive_config, run_monitoring_loop,
     spawn_backup_watcher, spawn_self_heal_watcher, spawn_slot_recovery_watcher,
-    update_pg_hba_for_replication, Config, RestapiAddressSource,
+    update_pg_hba_for_replication, Config, PinOutcome, PinSource, RestapiAddressSource,
 };
 use postgres_patroni::pgbackrest::{derive_pgbackrest_repo_path, read_wal_level};
 use postgres_patroni::wal_archive::{
@@ -32,7 +35,7 @@ use postgres_patroni::wal_archive::{
     spawn_bootstrap_stanza_create, translate_wal_env_to_pgbackrest, validate_wal_archive_bucket,
 };
 use postgres_patroni::{volume_root, Telemetry, TelemetryEvent};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -43,72 +46,11 @@ use std::time::Duration;
 use tokio::process::Command;
 use tracing::{error, info, warn};
 
-/// Request body for etcd v3 range API
-#[derive(Serialize)]
-struct EtcdRangeRequest {
-    key: String,
-}
-
 /// Response from etcd v3 range API
 #[derive(Deserialize)]
 struct EtcdRangeResponse {
     #[serde(default)]
     kvs: Option<Vec<serde_json::Value>>,
-}
-
-#[derive(Serialize)]
-struct EtcdAuthRequest<'a> {
-    name: &'a str,
-    password: &'a str,
-}
-
-#[derive(Deserialize)]
-struct EtcdAuthResponse {
-    #[serde(default)]
-    token: Option<String>,
-}
-
-/// Token for etcd's HTTP gateway, or `None` when the cluster has not enabled
-/// authentication (the request is then accepted without one). Any other
-/// failure also yields `None`; the following request surfaces the real error.
-async fn etcd_gateway_token(
-    client: &reqwest::Client,
-    host: &str,
-    cred: Option<&postgres_patroni::patroni::Credential>,
-) -> Option<String> {
-    let cred = cred?;
-    let url = format!("http://{}/v3/auth/authenticate", host.trim());
-    let resp = client
-        .post(&url)
-        .json(&EtcdAuthRequest {
-            name: &cred.username,
-            password: &cred.password,
-        })
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    resp.json::<EtcdAuthResponse>().await.ok()?.token
-}
-
-/// `POST /v3/kv/range` for one key on one etcd host, authenticating first when
-/// a credential is configured.
-async fn etcd_range(
-    client: &reqwest::Client,
-    host: &str,
-    key_base64: &str,
-    cred: Option<&postgres_patroni::patroni::Credential>,
-) -> reqwest::Result<reqwest::Response> {
-    let url = format!("http://{}/v3/kv/range", host.trim());
-    let mut req = client.post(&url).json(&EtcdRangeRequest {
-        key: key_base64.to_string(),
-    });
-    if let Some(token) = etcd_gateway_token(client, host, cred).await {
-        req = req.header(reqwest::header::AUTHORIZATION, token);
-    }
-    req.send().await
 }
 
 /// Wait for the Patroni cluster to exist in etcd before starting.
@@ -294,154 +236,170 @@ fn should_wipe_incomplete_clone(
         && wipe_has_safe_clone_source(pgdata_is_dedicated_subdir, leader, my_name)
 }
 
-/// A staged rotation survives a restart before the variable commit. Prove
-/// the candidate against the elected primary AND authenticated DCS before
-/// re-pinning; an edited variable alone cannot alter a dataset credential.
-async fn reconcile_rotation_at_boot(config: &mut Config) -> Result<()> {
-    let Some(pin) = postgres_patroni::patroni::read_credential_pin(&config.data_dir) else {
-        return Ok(());
-    };
-    let journal = format!("{}/.railway_rotation", config.data_dir);
-    let pending = std::fs::read(&journal)
-        .ok()
-        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok());
-    let mut candidates = Vec::new();
-    if let Some(request) = &pending {
-        for key in ["newPassword", "currentPassword"] {
-            if let Some(password) = request[key].as_str() {
-                candidates.push(password.to_string());
-            }
+/// The passwords a boot presents to etcd, in order, each once: every staged
+/// rotation's target and origin (PGDATA's journal, then the volume's copy),
+/// then the variables, then the pin.
+fn rotation_boot_candidates(
+    journals: &[serde_json::Value],
+    variables_superuser_pass: &str,
+    pinned_superuser_pass: &str,
+) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let staged = journals
+        .iter()
+        .flat_map(|request| ["newPassword", "currentPassword"].map(|key| request[key].as_str()))
+        .flatten();
+    for password in staged.chain([variables_superuser_pass, pinned_superuser_pass]) {
+        if !candidates.iter().any(|c| c == password) {
+            candidates.push(password.to_string());
         }
     }
-    candidates.push(config.superuser_pass.clone());
-    candidates.push(pin.superuser_pass.clone());
+    candidates
+}
+
+/// The passwords a boot holds against the leader's roles. With a rotation
+/// staged, any of the boot's candidates may be the one the roles carry.
+/// Without one, a single password is in question: the one etcd accepted, or,
+/// where etcd does not authenticate, the variables'.
+fn role_password_candidates(
+    candidates: &[String],
+    rotation_staged: bool,
+    dcs_accepted: Option<&str>,
+    variables_superuser_pass: &str,
+) -> Vec<String> {
+    if rotation_staged {
+        return candidates.to_vec();
+    }
+    vec![dcs_accepted.unwrap_or(variables_superuser_pass).to_string()]
+}
+
+/// A staged rotation survives a restart before the variable commit, and a
+/// member that was not running while the cluster rotated comes back with the
+/// variable already moved. Prove the candidate against the elected primary,
+/// and against the DCS where it authenticates, before re-pinning; an edited
+/// variable alone cannot alter a dataset credential.
+///
+/// A reinitialize mid-rotation empties PGDATA, pin and journal included. The
+/// boot that follows reads the volume's copies instead, so it presents the
+/// credential the rotation moved etcd to rather than the stale variables
+/// (which the etcd pre-flight would refuse on every boot until the rotation
+/// failed). Nothing is written into an empty PGDATA: the clone needs it empty
+/// and brings the leader's pin.
+async fn reconcile_rotation_at_boot(config: &mut Config, volume_root: &str) -> Result<()> {
+    let Some((pin, source)) =
+        postgres_patroni::patroni::pin_for_boot(&config.data_dir, volume_root)
+    else {
+        return Ok(());
+    };
+    if source == PinSource::VolumeCopy {
+        info!("PGDATA carries no credential pin (wiped, or a clone in progress); reconciling against the volume's copy");
+    }
+    let journals: Vec<serde_json::Value> = [
+        std::fs::read(format!("{}/.railway_rotation", config.data_dir)).ok(),
+        postgres_patroni::patroni::read_rotation_journal_copy(&config.data_dir, volume_root),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|body| serde_json::from_slice(&body).ok())
+    .collect();
+    let candidates =
+        rotation_boot_candidates(&journals, &config.superuser_pass, &pin.superuser_pass);
+    let pending = journals.first();
     if pending.is_none() && config.superuser_pass == pin.superuser_pass {
         return Ok(());
     }
-    let mut accepted = None;
+    // etcd vouches for a password only where it authenticates. On a cluster
+    // created before the etcd root password it accepts anyone: the DCS is
+    // read without a credential and the leader's roles alone decide.
+    let mut credential = None;
+    let mut dcs_open = false;
     for password in &candidates {
-        let credential = postgres_patroni::patroni::Credential {
+        let candidate = postgres_patroni::patroni::Credential {
             username: "root".into(),
             password: password.clone(),
         };
-        if probe_etcd_credential(&config.etcd_hosts, &credential, Duration::from_secs(2)).await
-            == EtcdAuthProbe::Accepted
-        {
-            accepted = Some(credential);
-            break;
+        match probe_etcd_credential(&config.etcd_hosts, &candidate, Duration::from_secs(2)).await {
+            EtcdAuthProbe::Accepted => {
+                credential = Some(candidate);
+                break;
+            }
+            EtcdAuthProbe::NotEnabled => {
+                dcs_open = true;
+                break;
+            }
+            EtcdAuthProbe::Rejected | EtcdAuthProbe::Inconclusive => {}
         }
     }
-    let Some(credential) = accepted else {
+    if credential.is_none() && !dcs_open {
         return Ok(());
-    };
+    }
+    let role_candidates = role_password_candidates(
+        &candidates,
+        pending.is_some(),
+        credential.as_ref().map(|c| c.password.as_str()),
+        &config.superuser_pass,
+    );
     // A staged restart may fall between the SQL and DCS commits. Each plane
     // uses a proven credential until the coordinator completes that boundary.
     if pending.is_some() {
         config.superuser_pass = pin.superuser_pass.clone();
         config.repl_pass = pin.repl_pass.clone();
         config.app_pass = pin.app_pass.clone();
-        if let Some(auth) = config.etcd_auth.as_mut() {
+        if let (Some(auth), Some(credential)) = (config.etcd_auth.as_mut(), credential.as_ref()) {
             auth.password = credential.password.clone();
         }
         if let Some(auth) = config.restapi_auth.as_mut() {
             auth.password = pin.superuser_pass.clone();
         }
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()?;
-    let proof = async {
-        for host in config.etcd_hosts.split(',') {
-            let attempt = async {
-                let leader_key = BASE64.encode(format!("/service/{}/leader", config.scope));
-                let response = etcd_range(&client, host, &leader_key, Some(&credential)).await?;
-                let value: serde_json::Value = response.error_for_status()?.json().await?;
-                let leader = String::from_utf8(
-                    BASE64.decode(value["kvs"][0]["value"].as_str().context("leader absent")?)?,
-                )?;
-                let member_key =
-                    BASE64.encode(format!("/service/{}/members/{}", config.scope, leader));
-                let response = etcd_range(&client, host, &member_key, Some(&credential)).await?;
-                let value: serde_json::Value = response.error_for_status()?.json().await?;
-                let member: serde_json::Value = serde_json::from_slice(
-                    &BASE64.decode(value["kvs"][0]["value"].as_str().context("member absent")?)?,
-                )?;
-                let url = reqwest::Url::parse(
-                    member["conn_url"]
-                        .as_str()
-                        .context("primary endpoint absent")?,
-                )?;
-                for candidate in &candidates {
-                    if pending.is_none() && *candidate != credential.password {
-                        continue;
-                    }
-                    let roles = async {
-                        let (sql, connection) = tokio_postgres::Config::new()
-                            .host(url.host_str().context("missing host")?)
-                            .port(url.port().unwrap_or(5432))
-                            .user(&config.superuser)
-                            .password(candidate)
-                            .dbname("postgres")
-                            .connect_timeout(Duration::from_secs(3))
-                            .connect(tokio_postgres::NoTls)
-                            .await?;
-                        tokio::spawn(async move {
-                            let _ = connection.await;
-                        });
-                        anyhow::ensure!(
-                            !sql.query_one("SELECT pg_is_in_recovery()", &[])
-                                .await?
-                                .get::<_, bool>(0),
-                            "leader changed"
-                        );
-                        for user in [&config.superuser, &config.repl_user, &config.app_user] {
-                            let row = sql
-                                .query_one(
-                                    "SELECT rolpassword FROM pg_authid WHERE rolname = $1",
-                                    &[user],
-                                )
-                                .await?;
-                            let verifier: Option<String> = row.get(0);
-                            anyhow::ensure!(
-                                verifier.is_some_and(|value| {
-                                    postgres_patroni::patroni::scram::verify(
-                                        &value, user, candidate,
-                                    ) == postgres_patroni::patroni::scram::VerifierCheck::Matches
-                                }),
-                                "role password differs"
-                            );
-                        }
-                        Ok::<(), anyhow::Error>(())
-                    };
-                    if roles.await.is_ok() {
-                        return Ok::<String, anyhow::Error>(candidate.clone());
-                    }
-                }
-                anyhow::bail!("no database credential proved")
-            };
-            if let Ok(candidate) = attempt.await {
-                return Ok::<String, anyhow::Error>(candidate);
-            }
-        }
-        anyhow::bail!("primary unavailable")
-    };
     // Never log database connection errors: some drivers include credentials.
-    let Ok(Ok(candidate)) = tokio::time::timeout(Duration::from_secs(20), proof).await else {
+    let answer = {
+        let cluster = Cluster {
+            etcd_hosts: &config.etcd_hosts,
+            scope: &config.scope,
+            superuser: &config.superuser,
+            replication_user: &config.repl_user,
+            app_user: &config.app_user,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            ask_leader(&cluster, credential.as_ref(), &role_candidates),
+        )
+        .await
+    };
+    let Ok(LeaderAnswer::Carries(candidate)) = answer else {
         return Ok(());
     };
     config.superuser_pass = candidate.clone();
     config.repl_pass = candidate.clone();
     config.app_pass = candidate.clone();
-    if let Some(auth) = config.etcd_auth.as_mut() {
+    if let (Some(auth), Some(credential)) = (config.etcd_auth.as_mut(), credential) {
         auth.password = credential.password;
     }
     if let Some(auth) = config.restapi_auth.as_mut() {
         auth.password = candidate;
     }
-    postgres_patroni::patroni::write_credential_pin(
+    persist_proven_pin(
         &config.data_dir,
+        volume_root,
+        source,
         &postgres_patroni::patroni::PinnedCredentials::from_config(config),
-    )?;
+    )
+}
+
+/// Pin what the boot proved. Into PGDATA only when it carries a pin: an empty
+/// PGDATA is about to be cloned over and must stay empty, so there only the
+/// volume's copy follows (the clone brings the leader's pin).
+fn persist_proven_pin(
+    data_dir: &str,
+    volume_root: &str,
+    source: PinSource,
+    proven: &postgres_patroni::patroni::PinnedCredentials,
+) -> Result<()> {
+    if source == PinSource::Pgdata {
+        postgres_patroni::patroni::write_credential_pin(data_dir, proven)?;
+    }
+    postgres_patroni::patroni::sync_credential_pin_copy(data_dir, volume_root, proven);
     Ok(())
 }
 
@@ -510,6 +468,171 @@ fn wipe_pgdata_contents(data_dir: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What a boot finds about the record `patroni-initdb` writes at the volume
+/// root when the initdb of a first bootstrap starts (see
+/// `postgres_patroni::initdb_started_marker`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitdbRecord {
+    /// No initdb is on record: PGDATA is whatever the rest of the boot finds.
+    Absent,
+    /// The record has nothing left to describe: the bootstrap it announced
+    /// completed, or PGDATA is empty. The boot removes it.
+    Spent,
+    /// initdb started on this volume and the bootstrap never completed: PGDATA
+    /// holds only what that initdb and its unfinished bootstrap wrote. The boot
+    /// discards it so Patroni bootstraps again.
+    InterruptedBootstrap,
+    /// The record stands but the discard's preconditions do not hold; the boot
+    /// leaves the record and PGDATA as they are.
+    Unresolved,
+}
+
+/// Pure classification of the initdb-started record (unit-tested). PGDATA is
+/// discarded only for `InterruptedBootstrap`, which takes all of: the record
+/// is present (initdb ran here on an empty PGDATA), the bootstrap-complete
+/// marker is absent (that bootstrap never finished), PGDATA is non-empty and a
+/// dedicated subdirectory of the volume, and no major upgrade is in flight.
+fn classify_initdb_record(
+    initdb_started: bool,
+    bootstrap_complete: bool,
+    data_dir_nonempty: bool,
+    pgdata_is_dedicated_subdir: bool,
+    upgrade_in_flight: bool,
+) -> InitdbRecord {
+    if !initdb_started {
+        InitdbRecord::Absent
+    } else if bootstrap_complete || !data_dir_nonempty {
+        InitdbRecord::Spent
+    } else if pgdata_is_dedicated_subdir && !upgrade_in_flight {
+        InitdbRecord::InterruptedBootstrap
+    } else {
+        InitdbRecord::Unresolved
+    }
+}
+
+/// Reads the volume and classifies its initdb-started record.
+fn initdb_record_on_volume(data_dir: &str, volume_root: &str) -> InitdbRecord {
+    classify_initdb_record(
+        Path::new(&postgres_patroni::initdb_started_marker(volume_root)).exists(),
+        Path::new(&format!("{}/.patroni_bootstrap_complete", volume_root)).exists(),
+        data_dir_nonempty(data_dir),
+        pgdata_is_dedicated_subdir(data_dir, volume_root),
+        major_upgrade::upgrade_in_flight(volume_root),
+    )
+}
+
+/// Removes the initdb-started record. A record that stays behind would
+/// describe whatever PGDATA holds next, so a failed removal is an error.
+fn remove_initdb_started_record(volume_root: &str) -> Result<()> {
+    let path = postgres_patroni::initdb_started_marker(volume_root);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {path}")),
+    }
+}
+
+/// etcd transaction that deletes `/service/{scope}/initialize` only while its
+/// value is empty. Patroni creates the key empty when it starts a bootstrap
+/// and writes the system identifier into it once the bootstrap succeeds, so
+/// the comparison matches a bootstrap in progress and leaves the key of a
+/// formed cluster alone.
+fn release_in_progress_initialize_txn(scope: &str) -> serde_json::Value {
+    let key = BASE64.encode(format!("/service/{}/initialize", scope).as_bytes());
+    serde_json::json!({
+        "compare": [{"key": key, "target": "VALUE", "value": ""}],
+        "success": [{"request_delete_range": {"key": key}}],
+    })
+}
+
+#[derive(Deserialize)]
+struct EtcdTxnResponse {
+    #[serde(default)]
+    succeeded: bool,
+}
+
+/// Releases the in-progress `/initialize` claim of the bootstrap this member
+/// was running when it died. Patroni only bootstraps a new cluster when the
+/// key is absent, so while it stays, this member (and every other one) waits
+/// for a leader that is not coming. `Ok(true)` when the key was deleted,
+/// `Ok(false)` when etcd answered that there is no empty-valued key; an error
+/// when no etcd host answered.
+async fn release_in_progress_initialize(config: &Config) -> Result<bool> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .context("Failed to create HTTP client")?;
+    let body = release_in_progress_initialize_txn(&config.scope);
+    for host in config.etcd_hosts.split(',') {
+        let url = format!("http://{}/v3/kv/txn", host.trim());
+        let mut req = client.post(&url).json(&body);
+        if let Some(token) = etcd_gateway_token(&client, host, config.etcd_auth.as_ref()).await {
+            req = req.header(reqwest::header::AUTHORIZATION, token);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(txn) = resp.json::<EtcdTxnResponse>().await {
+                    return Ok(txn.succeeded);
+                }
+            }
+            Ok(resp) => {
+                warn!(host = %host, status = %resp.status(), "etcd returned non-success status");
+            }
+            Err(e) => warn!(host = %host, error = %e, "Failed to connect to etcd"),
+        }
+    }
+    anyhow::bail!(
+        "no etcd host answered the request to release the in-progress /service/{}/initialize",
+        config.scope
+    )
+}
+
+/// Resolves the initdb-started record before anything else reads PGDATA.
+///
+/// For an interrupted first bootstrap the order is: release the dead
+/// bootstrap's `/initialize` claim, empty PGDATA, remove the record. Each step
+/// is repeatable and the record goes last, so a boot that dies or fails part
+/// way through is picked up by the next one.
+async fn resolve_initdb_record(
+    config: &Config,
+    volume_root: &str,
+    telemetry: &Telemetry,
+) -> Result<()> {
+    match initdb_record_on_volume(&config.data_dir, volume_root) {
+        InitdbRecord::Absent => Ok(()),
+        InitdbRecord::Spent => remove_initdb_started_record(volume_root),
+        InitdbRecord::Unresolved => {
+            warn!(
+                data_dir = %config.data_dir,
+                volume_root = %volume_root,
+                "An initdb started on this volume and its bootstrap never completed, but PGDATA is the volume root or a major upgrade is in flight; leaving the data directory as it is"
+            );
+            Ok(())
+        }
+        InitdbRecord::InterruptedBootstrap => {
+            warn!(
+                data_dir = %config.data_dir,
+                "The first bootstrap of this member was interrupted (initdb started, bootstrap never completed); discarding what it left so Patroni bootstraps again"
+            );
+            let released = release_in_progress_initialize(config).await.context(
+                "Failed to release the interrupted bootstrap's /initialize claim; the data directory is untouched and the next boot retries",
+            )?;
+            wipe_pgdata_contents(&config.data_dir)
+                .context("Failed to discard the interrupted bootstrap's data directory")?;
+            remove_initdb_started_record(volume_root)?;
+            telemetry.send(TelemetryEvent::ComponentError {
+                component: "patroni-runner".to_string(),
+                error: format!(
+                    "{} was stopped during its first bootstrap (initdb started, bootstrap never completed); discarded the partial data directory (in-progress /initialize released: {released}) and bootstrapping again",
+                    config.name
+                ),
+                context: "interrupted first bootstrap".to_string(),
+            });
+            Ok(())
+        }
+    }
 }
 
 /// A failed marker removal is more than a stale file: the self-heal watcher
@@ -637,6 +760,22 @@ async fn handle_reseed_marker(
 }
 
 /// The drifted-variable list as a telemetry field.
+/// Whether the volume carries a cluster whose credentials must be pinned, for
+/// `apply_credential_pin`'s `has_cluster_data`. A bootstrapped volume has
+/// pg_control and the bootstrap marker. A volume adopted THIS boot
+/// (`PATRONI_ADOPT_EXISTING_DATA=true` over vanilla data) has the marker only
+/// because the adoption branch just wrote it; `has_marker` was read before
+/// that write and still says false. That volume is a cluster all the same:
+/// Patroni adopts it instead of bootstrapping, so `post_bootstrap`, which
+/// pins the credentials on a real bootstrap, never runs for it. Without the
+/// adoption term here, every template-created cluster booted unpinned (found
+/// 2026-10-22): the leader pinned only on its second boot, replicas cloned
+/// from it in between carried neither pin nor marker, and the rotation
+/// endpoint refused them all with "credential pin unavailable".
+fn volume_carries_cluster(has_pg_control: bool, has_marker: bool, adopted_this_boot: bool) -> bool {
+    has_pg_control && (has_marker || adopted_this_boot)
+}
+
 fn drifted_summary(drifted: &[&str]) -> String {
     if drifted.is_empty() {
         "none recorded".to_string()
@@ -1477,10 +1616,10 @@ async fn async_main() -> Result<()> {
     translate_wal_env_to_pgbackrest();
 
     // Capture health server config BEFORE clearing PG* env vars
-    let health_config = HealthServerConfig::from_env();
+    let mut health_config = HealthServerConfig::from_env();
 
     let mut config = Config::from_env()?;
-    reconcile_rotation_at_boot(&mut config).await?;
+    reconcile_rotation_at_boot(&mut config, &volume_root).await?;
 
     info!(
         node = %config.name,
@@ -1574,6 +1713,13 @@ async fn async_main() -> Result<()> {
     // just sheds the marker.
     handle_reseed_marker(&config, &volume_root, image_major.as_deref(), &telemetry).await?;
 
+    // A member killed during its first bootstrap restarts on a PGDATA that
+    // initdb left half-written (pg_control present, catalogs missing). Resolve
+    // that here, ahead of the adoption branch and the pg_control checks below,
+    // so they see the directory an interrupted bootstrap leaves once discarded:
+    // an empty one.
+    resolve_initdb_record(&config, &volume_root, &telemetry).await?;
+
     // Unconditional, every boot, every node — not gated behind
     // `adopt_existing_data`. pg_hba.conf lives on the volume and nothing else
     // ever revisits it after it is first written; whichever member is
@@ -1591,7 +1737,8 @@ async fn async_main() -> Result<()> {
     let has_pg_control = Path::new(&pg_control_path).exists();
     let has_marker = Path::new(&bootstrap_marker).exists();
 
-    if config.adopt_existing_data && has_pg_control && !has_marker {
+    let adopted_this_boot = config.adopt_existing_data && has_pg_control && !has_marker;
+    if adopted_this_boot {
         info!("PATRONI_ADOPT_EXISTING_DATA=true - migrating from vanilla PostgreSQL");
         fs::write(&bootstrap_marker, "").context("Failed to create bootstrap marker")?;
     } else if has_pg_control && has_marker {
@@ -1608,7 +1755,8 @@ async fn async_main() -> Result<()> {
     // would only break replication/rewind against the leader (see
     // patroni::credential_pin). Must run before generate_patroni_config and
     // before anything else reads config.*_pass.
-    let has_cluster_data = has_pg_control && has_marker;
+    let has_cluster_data = volume_carries_cluster(has_pg_control, has_marker, adopted_this_boot);
+    let variables_superuser_pass = config.superuser_pass.clone();
     let pin_outcome = apply_credential_pin(
         &mut config,
         has_cluster_data,
@@ -1616,6 +1764,23 @@ async fn async_main() -> Result<()> {
         &telemetry,
     );
     info!(outcome = ?pin_outcome, "credential pin reconciled");
+    // This boot kept the pin against a variable the cluster did not vouch
+    // for. If the cluster rotated while this member was not running and could
+    // not be asked just now, the variable is right and the pin is behind: the
+    // health server keeps asking and adopts it once the leader answers.
+    if matches!(pin_outcome, PinOutcome::KeptPinned(_))
+        && variables_superuser_pass != config.superuser_pass
+    {
+        health_config.unadopted_variable = Some(UnadoptedVariable {
+            password: variables_superuser_pass,
+            pinned: config.superuser_pass.clone(),
+        });
+    }
+    // Whatever this boot pinned (adopted, re-pinned, kept), the volume's copy
+    // follows it, so a later wipe of PGDATA still leaves it behind.
+    if let Some(pin) = postgres_patroni::patroni::read_credential_pin(&config.data_dir) {
+        postgres_patroni::patroni::sync_credential_pin_copy(&config.data_dir, &volume_root, &pin);
+    }
 
     // Recover the debris of an interrupted clone. A non-empty data directory
     // with NO pg_control is what a pg_basebackup killed mid-stream leaves
@@ -1740,6 +1905,21 @@ async fn async_main() -> Result<()> {
     };
     if wal_level == "logical" {
         info!("Adopted cluster has wal_level=logical; preserving it in Patroni bootstrap config");
+    }
+
+    // The cluster's DCS config, read once for the two local parameters below.
+    let dcs = preload::read_dcs_config(&config).await;
+
+    // This member's own preload list (DCS list + image libraries), rendered
+    // locally so DCS never names a library an older member's image lacks.
+    config.member_preload_libraries = preload::resolve_member_preload(&dcs);
+
+    // The key exchange this member offers: the hybrid post-quantum groups
+    // first on PostgreSQL 18+, when the image's OpenSSL has them and neither
+    // SSL_GROUPS nor DCS says otherwise.
+    config.ssl_groups = postgres_patroni::ssl_groups_from_env(&dcs.parameter("ssl_groups"));
+    if let Some((setting, value)) = &config.ssl_groups {
+        info!(setting, value = %value, "TLS key exchange for this member");
     }
 
     // Generate and write Patroni config
@@ -1933,13 +2113,250 @@ async fn async_main() -> Result<()> {
 mod tests {
     use super::{
         available_bytes, blank_credential_vars, build_pgbackrest_recovery_source_conf,
-        build_pitr_managed_block, clear_clone_wipe_attempts, clone_wipe_ledger_path,
-        configure_pitr_recovery, data_dir_nonempty, pgdata_is_dedicated_subdir,
-        read_clone_wipe_attempts, record_clone_wipe_attempt, should_wipe_incomplete_clone,
-        strip_pitr_managed_block, wipe_has_safe_clone_source, wipe_pgdata_contents, Config,
+        build_pitr_managed_block, classify_initdb_record, clear_clone_wipe_attempts,
+        clone_wipe_ledger_path, configure_pitr_recovery, data_dir_nonempty,
+        initdb_record_on_volume, persist_proven_pin, pgdata_is_dedicated_subdir,
+        read_clone_wipe_attempts, record_clone_wipe_attempt, release_in_progress_initialize_txn,
+        remove_initdb_started_record, role_password_candidates, rotation_boot_candidates,
+        should_wipe_incomplete_clone, strip_pitr_managed_block, volume_carries_cluster,
+        wipe_has_safe_clone_source, wipe_pgdata_contents, Config, InitdbRecord,
         RecoverySourceConfParams, RestapiAddressSource, MAX_CLONE_WIPE_ATTEMPTS,
         PITR_MANAGED_MARKER,
     };
+
+    /// A volume in the standard layout: `<root>/pgdata` holding `entries`.
+    fn volume_with_pgdata(entries: &[&str]) -> (tempfile::TempDir, String, String) {
+        let volume = tempfile::tempdir().unwrap();
+        let root = volume.path().to_str().unwrap().to_string();
+        let pgdata = format!("{root}/pgdata");
+        std::fs::create_dir_all(format!("{pgdata}/global")).unwrap();
+        for entry in entries {
+            std::fs::write(format!("{pgdata}/{entry}"), "x").unwrap();
+        }
+        (volume, root, pgdata)
+    }
+
+    #[test]
+    fn a_pgdata_left_by_an_initdb_whose_bootstrap_never_completed_is_discarded() {
+        // What a SIGKILL mid-initdb leaves: pg_control written, catalogs
+        // missing, the initdb-started record, no bootstrap-complete marker.
+        let (_volume, root, pgdata) = volume_with_pgdata(&["PG_VERSION", "global/pg_control"]);
+        std::fs::write(postgres_patroni::initdb_started_marker(&root), "").unwrap();
+        assert_eq!(
+            initdb_record_on_volume(&pgdata, &root),
+            InitdbRecord::InterruptedBootstrap
+        );
+
+        // Killed before initdb reached pg_control: same verdict.
+        std::fs::remove_file(format!("{pgdata}/global/pg_control")).unwrap();
+        assert_eq!(
+            initdb_record_on_volume(&pgdata, &root),
+            InitdbRecord::InterruptedBootstrap
+        );
+
+        // The discard leaves an empty PGDATA and no record, which is the
+        // volume Patroni bootstraps from scratch.
+        wipe_pgdata_contents(&pgdata).unwrap();
+        assert_eq!(initdb_record_on_volume(&pgdata, &root), InitdbRecord::Spent);
+        remove_initdb_started_record(&root).unwrap();
+        assert_eq!(
+            initdb_record_on_volume(&pgdata, &root),
+            InitdbRecord::Absent
+        );
+        assert!(!data_dir_nonempty(&pgdata));
+    }
+
+    #[test]
+    fn a_pgdata_with_no_initdb_on_record_is_never_an_interrupted_bootstrap() {
+        // A replica's clone, an adopted standalone volume and a restored
+        // directory all look like this: pg_control, no bootstrap-complete
+        // marker, and no initdb ever started by Patroni on this volume.
+        let (_volume, root, pgdata) = volume_with_pgdata(&["PG_VERSION", "global/pg_control"]);
+        assert_eq!(
+            initdb_record_on_volume(&pgdata, &root),
+            InitdbRecord::Absent
+        );
+
+        // Every combination of the other inputs keeps that verdict.
+        for bits in 0..16u8 {
+            assert_eq!(
+                classify_initdb_record(
+                    false,
+                    bits & 1 != 0,
+                    bits & 2 != 0,
+                    bits & 4 != 0,
+                    bits & 8 != 0
+                ),
+                InitdbRecord::Absent,
+                "bits={bits:04b}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_completed_bootstrap_is_never_an_interrupted_one() {
+        // Killed between post-bootstrap writing its marker and removing the
+        // record: both files exist and the data is a bootstrapped cluster.
+        let (_volume, root, pgdata) = volume_with_pgdata(&["PG_VERSION", "global/pg_control"]);
+        std::fs::write(postgres_patroni::initdb_started_marker(&root), "").unwrap();
+        std::fs::write(format!("{root}/.patroni_bootstrap_complete"), "").unwrap();
+        assert_eq!(initdb_record_on_volume(&pgdata, &root), InitdbRecord::Spent);
+
+        for bits in 0..8u8 {
+            assert_eq!(
+                classify_initdb_record(true, true, bits & 1 != 0, bits & 2 != 0, bits & 4 != 0),
+                InitdbRecord::Spent,
+                "bits={bits:03b}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_discard_needs_a_dedicated_pgdata_and_no_upgrade_in_flight() {
+        assert_eq!(
+            classify_initdb_record(true, false, true, true, false),
+            InitdbRecord::InterruptedBootstrap
+        );
+        // PGDATA at the volume root shares the directory with the certs and
+        // the markers.
+        assert_eq!(
+            classify_initdb_record(true, false, true, false, false),
+            InitdbRecord::Unresolved
+        );
+        assert_eq!(
+            classify_initdb_record(true, false, true, true, true),
+            InitdbRecord::Unresolved
+        );
+        // An empty PGDATA has nothing to discard; the record is spent.
+        assert_eq!(
+            classify_initdb_record(true, false, false, true, false),
+            InitdbRecord::Spent
+        );
+    }
+
+    #[test]
+    fn removing_an_absent_initdb_record_succeeds() {
+        let volume = tempfile::tempdir().unwrap();
+        remove_initdb_started_record(volume.path().to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_initialize_release_only_matches_an_empty_value() {
+        use base64::Engine as _;
+        let txn = release_in_progress_initialize_txn("my-scope");
+        let key = base64::engine::general_purpose::STANDARD.encode("/service/my-scope/initialize");
+        assert_eq!(
+            txn,
+            serde_json::json!({
+                "compare": [{"key": key, "target": "VALUE", "value": ""}],
+                "success": [{"request_delete_range": {"key": key}}],
+            })
+        );
+        // The delete addresses the one key: no range_end, no failure branch.
+        assert!(txn["success"][0]["request_delete_range"]
+            .get("range_end")
+            .is_none());
+        assert!(txn.get("failure").is_none());
+    }
+
+    #[test]
+    fn the_initdb_launcher_writes_the_record_the_runner_reads() {
+        let launcher = include_str!("../../initdb-first-bootstrap.sh");
+        let marker = postgres_patroni::initdb_started_marker("${volume_root}");
+        assert!(
+            launcher.contains(&format!("marker=\"{marker}\"")),
+            "initdb-first-bootstrap.sh must write {marker}"
+        );
+    }
+
+    #[test]
+    fn a_boot_mid_rotation_presents_the_pending_password_first_and_each_once() {
+        // Reinitialized between the rotation's etcd step and its own member
+        // step: etcd holds "new", the variables and the pin still say "old".
+        let journal = serde_json::json!({"newPassword": "new", "currentPassword": "old"});
+        assert_eq!(
+            rotation_boot_candidates(&[journal.clone()], "old", "old"),
+            vec!["new", "old"]
+        );
+        // PGDATA's journal (an older rotation restored with a backup) and the
+        // volume's copy (the one in flight): both are presented.
+        let older = serde_json::json!({"newPassword": "old", "currentPassword": "older"});
+        assert_eq!(
+            rotation_boot_candidates(&[older, journal], "old", "old"),
+            vec!["old", "older", "new"]
+        );
+        // Nothing staged: the variables, then the pin.
+        assert_eq!(
+            rotation_boot_candidates(&[], "edited", "pinned"),
+            vec!["edited", "pinned"]
+        );
+    }
+
+    #[test]
+    fn the_leader_is_asked_about_one_password_unless_a_rotation_is_staged() {
+        let candidates = vec!["variable".to_string(), "pinned".to_string()];
+        // A member that was away while the cluster rotated, on a cluster whose
+        // etcd authenticates: etcd already accepted the variables' password.
+        assert_eq!(
+            role_password_candidates(&candidates, false, Some("variable"), "variable"),
+            vec!["variable"]
+        );
+        // The same member where etcd accepts anyone: nothing vouched for the
+        // variables' password yet, so the leader is asked about it. Never
+        // about the pin: a leader that carries the pin says the variable was
+        // edited, and that boot keeps reporting the drift.
+        assert_eq!(
+            role_password_candidates(&candidates, false, None, "variable"),
+            vec!["variable"]
+        );
+        // etcd accepted the pin, not the edited variable.
+        assert_eq!(
+            role_password_candidates(&candidates, false, Some("pinned"), "variable"),
+            vec!["pinned"]
+        );
+        // A staged rotation may have stopped on either side of the role change.
+        let staged = vec!["new".to_string(), "old".to_string()];
+        assert_eq!(role_password_candidates(&staged, true, None, "old"), staged);
+    }
+
+    #[test]
+    fn a_boot_on_an_empty_pgdata_writes_nothing_into_it() {
+        let volume = tempfile::tempdir().unwrap();
+        let root = volume.path().to_str().unwrap();
+        let pgdata = format!("{root}/pgdata");
+        std::fs::create_dir(&pgdata).unwrap();
+        let proven = postgres_patroni::patroni::PinnedCredentials {
+            superuser_pass: "new".into(),
+            repl_pass: "new".into(),
+            app_pass: "new".into(),
+        };
+        persist_proven_pin(&pgdata, root, super::PinSource::VolumeCopy, &proven).unwrap();
+        assert_eq!(std::fs::read_dir(&pgdata).unwrap().count(), 0);
+        assert_eq!(
+            postgres_patroni::patroni::read_credential_pin_copy(root),
+            Some(proven.clone())
+        );
+        persist_proven_pin(&pgdata, root, super::PinSource::Pgdata, &proven).unwrap();
+        assert_eq!(
+            postgres_patroni::patroni::read_credential_pin(&pgdata),
+            Some(proven)
+        );
+    }
+
+    #[test]
+    fn a_volume_adopted_this_boot_counts_as_cluster_data_for_the_pin() {
+        // Bootstrapped earlier: pg_control + marker.
+        assert!(volume_carries_cluster(true, true, false));
+        // Adopted this boot: the marker was just written, but has_marker was
+        // read before the write. The pin must still be adopted now, or the
+        // conversion boots unpinned (post_bootstrap never runs on adoption).
+        assert!(volume_carries_cluster(true, false, true));
+        // Stale data without a marker, not adopted: about to be cloned over.
+        assert!(!volume_carries_cluster(true, false, false));
+        // No data at all: fresh volume, whatever the flags say.
+        assert!(!volume_carries_cluster(false, false, true));
+        assert!(!volume_carries_cluster(false, true, false));
+    }
 
     #[test]
     fn blank_credential_variables_are_withheld_from_patroni_set_ones_are_not() {
@@ -1995,6 +2412,8 @@ mod tests {
             wait_for_leader: false,
             synchronous_mode: false,
             failsafe_mode: true,
+            member_preload_libraries: None,
+            ssl_groups: None,
             wal_archive_bucket: None,
             wal_recover_from_bucket: None,
             pitr_target_time: None,

@@ -125,6 +125,22 @@ pub fn generate_patroni_config(config: &Config, wal_level: &str) -> String {
         String::new()
     };
 
+    // The image libraries are this member's own setting, never DCS's: a
+    // member still on an older image (rolling redeploy, PITR enable, a pinned
+    // tag) must not be told to load a library its image lacks. DCS is seeded
+    // with pg_stat_statements alone, which every image ships. See preload.rs.
+    let member_preload_param = match &config.member_preload_libraries {
+        Some(libs) => format!("    shared_preload_libraries: \"{}\"\n", yaml_quote(libs)),
+        None => String::new(),
+    };
+
+    // The key exchange groups are this member's own setting for the same
+    // reason: what its OpenSSL can offer is a property of its image.
+    let ssl_groups_param = match &config.ssl_groups {
+        Some((setting, value)) => format!("    {setting}: \"{}\"\n", yaml_quote(value)),
+        None => String::new(),
+    };
+
     // Throttle replica creation so a re-seed can never monopolize the
     // leader's volume: pg_basebackup is a single sequential stream read
     // directly off the live leader, and unthrottled it runs at the volume's
@@ -225,6 +241,8 @@ postgresql:
     max-rate: {basebackup_max_rate}
     checkpoint: fast
   pgpass: /tmp/pgpass
+  bin_name:
+    initdb: /usr/local/bin/patroni-initdb
   callbacks:
     on_role_change: /usr/local/bin/on-role-change
   authentication:
@@ -247,8 +265,8 @@ postgresql:
     ssl_cert_file: "{certs_dir}/server.crt"
     ssl_key_file: "{certs_dir}/server.key"
     ssl_ca_file: "{certs_dir}/root.crt"
-    max_slot_wal_keep_size: {max_slot_wal_keep_size}
-{pgbackrest_local_params}"#,
+{ssl_groups_param}    max_slot_wal_keep_size: {max_slot_wal_keep_size}
+{pgbackrest_local_params}{member_preload_param}"#,
         scope = config.scope,
         name = config.name,
         connect_address = config.connect_address,
@@ -277,6 +295,8 @@ postgresql:
         max_slot_wal_keep_size = config.max_slot_wal_keep_size,
         pgbackrest_archive_params = pgbackrest_archive_params,
         pgbackrest_local_params = pgbackrest_local_params,
+        member_preload_param = member_preload_param,
+        ssl_groups_param = ssl_groups_param,
         restapi_auth_block = restapi_auth_block,
         ctl_block = ctl_block,
         etcd_auth_block = etcd_auth_block,
@@ -407,6 +427,8 @@ mod tests {
             wait_for_leader: false,
             synchronous_mode: false,
             failsafe_mode: true,
+            member_preload_libraries: None,
+            ssl_groups: None,
             wal_archive_bucket: wal_archive_bucket.map(String::from),
             wal_recover_from_bucket: None,
             pitr_target_time: None,
@@ -425,6 +447,72 @@ mod tests {
             archive_timeout_secs,
             ..test_config(wal_archive_bucket)
         }
+    }
+
+    #[test]
+    fn the_image_preload_list_is_a_local_parameter_and_dcs_is_seeded_with_what_every_image_ships() {
+        let parse = |cfg: &Config| -> serde_yaml::Value {
+            serde_yaml::from_str(&generate_patroni_config(cfg, "replica"))
+                .expect("rendered patroni.yml must stay parseable")
+        };
+        let parsed = parse(&Config {
+            member_preload_libraries: Some("auto_explain,pg_stat_statements,pgaudit".into()),
+            ..test_config(Some("bucket"))
+        });
+        assert_eq!(
+            parsed["postgresql"]["parameters"]["shared_preload_libraries"].as_str(),
+            Some("auto_explain,pg_stat_statements,pgaudit")
+        );
+        // An older image reading this DCS value must find every library in it.
+        assert_eq!(
+            parsed["bootstrap"]["dcs"]["postgresql"]["parameters"]["shared_preload_libraries"]
+                .as_str(),
+            Some("pg_stat_statements")
+        );
+        assert_eq!(
+            parsed["postgresql"]["parameters"]["archive_mode"].as_str(),
+            Some("on"),
+            "the archive local params still render next to it"
+        );
+
+        let unresolved = parse(&test_config(None));
+        assert!(unresolved["postgresql"]["parameters"]["shared_preload_libraries"].is_null());
+    }
+
+    #[test]
+    fn ssl_groups_is_a_local_parameter_only_when_the_member_has_a_list() {
+        let mut config = test_config(None);
+        let without = generate_patroni_config(&config, "replica");
+        assert!(!without.contains("ssl_groups"), "{without}");
+
+        config.ssl_groups = Some(("ssl_groups", crate::DEFAULT_SSL_GROUPS.into()));
+        let with = generate_patroni_config(&config, "replica");
+        let local = with.split("\npostgresql:\n").nth(1).expect("local section");
+        assert!(
+            local.contains(&format!(
+                "    ssl_groups: \"{}\"\n",
+                crate::DEFAULT_SSL_GROUPS
+            )),
+            "{local}"
+        );
+        // Never through DCS: a member on an older image must not be handed it.
+        let dcs = with.split("\npostgresql:\n").next().unwrap();
+        assert!(!dcs.contains("ssl_groups"), "{dcs}");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&with).expect("valid yaml");
+        assert_eq!(
+            parsed["postgresql"]["parameters"]["ssl_groups"].as_str(),
+            Some(crate::DEFAULT_SSL_GROUPS)
+        );
+
+        // An older member's single curve renders as ssl_ecdh_curve.
+        config.ssl_groups = Some(("ssl_ecdh_curve", "secp384r1".into()));
+        let with = generate_patroni_config(&config, "replica");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&with).expect("valid yaml");
+        assert_eq!(
+            parsed["postgresql"]["parameters"]["ssl_ecdh_curve"].as_str(),
+            Some("secp384r1")
+        );
+        assert!(!with.contains("ssl_groups"), "{with}");
     }
 
     #[test]
@@ -570,6 +658,16 @@ mod tests {
         cfg.basebackup_max_rate = "64M".into();
         let yaml = generate_patroni_config(&cfg, "replica");
         assert!(yaml.contains("  basebackup:\n    max-rate: 64M\n    checkpoint: fast\n"));
+    }
+
+    #[test]
+    fn patroni_runs_initdb_through_the_launcher_that_records_it() {
+        let yaml = generate_patroni_config(&test_config(None), "replica");
+        let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(
+            doc["postgresql"]["bin_name"]["initdb"].as_str(),
+            Some("/usr/local/bin/patroni-initdb")
+        );
     }
 
     #[test]

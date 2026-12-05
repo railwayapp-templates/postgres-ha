@@ -29,10 +29,10 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 use bootstrap::{
-    bootstrap_as_follower, bootstrap_as_leader, bootstrap_marker_present, check_existing_cluster,
-    clean_stale_data, defrag_loop, local_liveness_watchdog, monitor_and_mark_bootstrap,
+    bootstrap_as_follower, bootstrap_as_leader, bootstrap_marker_present, clean_stale_data,
+    defrag_loop, find_existing_cluster, local_liveness_watchdog, monitor_and_mark_bootstrap,
 };
-use cluster::{clear_directory, has_local_data, start_etcd};
+use cluster::{clear_directory, has_local_data, is_name_collision, start_etcd};
 use config::{get_bootstrap_leader, Config};
 
 /// etcd panics on startup when a peer's commit index exceeds this member's last
@@ -57,6 +57,114 @@ fn is_raft_corruption_line(line: &str) -> bool {
 fn is_removed_member_line(line: &str) -> bool {
     line.contains("the member has been permanently removed from the cluster")
         || line.contains("data-dir used by this member must be removed")
+}
+
+/// etcd panics while applying its log when a peer it has no record of talks to
+/// it under its own cluster id ("failed to update; member unknown"). A
+/// bootstrap leader gets here after losing its volume while its siblings were
+/// down: it bootstrapped a single-member cluster, which carries the same
+/// cluster and member ids as the original, and the returning siblings then
+/// address it as the member they knew. The panic repeats on every start of the
+/// same data dir; the recovery is the same wipe and re-join as a fresh learner.
+/// Measured 2026-11-19 in `t_ha_start_order_etcd1_wiped_peers_down`: 36 starts,
+/// 36 panics, exit 2 each time.
+fn is_unknown_member_line(line: &str) -> bool {
+    line.contains("failed to update; member unknown")
+}
+
+/// etcd's gRPC gateway (`ETCD_ENABLE_GRPC_GATEWAY=true`, the HTTP/JSON API
+/// Patroni's etcd3 client talks to) relays each streaming call (Watch,
+/// LeaseKeepAlive) to gRPC and logs through grpclog's default logger, which
+/// etcd points at stderr in Go's `log` format: `2026/10/13 11:42:27 ERROR:
+/// Failed to send request: EOF` (etcd v3.6.6 `api/etcdserverpb/gw/rpc.pb.gw.go`,
+/// `request_Watch_Watch_0` / `request_Lease_LeaseKeepAlive_0`). The line is
+/// written every time the server ends a stream the client is still writing
+/// to, so a client that reopens a rejected watch in a tight loop produces it
+/// thousands of times a minute: a learner rejecting Patroni's watches
+/// ("rpc not supported for learner") logged it twice every ~50 ms, ~7M lines a
+/// day per member. Only these exact gateway messages are throttled (an
+/// allowlist); every other line passes through untouched.
+const GATEWAY_STREAM_NOISE: &[&str] = &[
+    "ERROR: Failed to send request: ",
+    "ERROR: Failed to terminate client stream: ",
+];
+
+/// How often a throttled gateway line is let through.
+const GATEWAY_NOISE_WINDOW: Duration = Duration::from_secs(60);
+
+/// The throttling key of a gateway stream line: the message without Go's
+/// `YYYY/MM/DD HH:MM:SS ` prefix. None for every line that is not one of
+/// `GATEWAY_STREAM_NOISE`.
+fn gateway_noise_key(line: &str) -> Option<&str> {
+    let message = match line.get(..20) {
+        Some(prefix) if is_go_log_timestamp(prefix) => &line[20..],
+        _ => line,
+    };
+    GATEWAY_STREAM_NOISE
+        .iter()
+        .any(|p| message.starts_with(p))
+        .then_some(message)
+}
+
+/// `2026/10/13 11:42:27 ` (Go `log.LstdFlags`, followed by a space).
+fn is_go_log_timestamp(prefix: &str) -> bool {
+    let b = prefix.as_bytes();
+    b.len() == 20
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'/',
+            10 | 19 => *c == b' ',
+            13 | 16 => *c == b':',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// What to do with one throttled line.
+#[derive(Debug, PartialEq, Eq)]
+enum Throttle {
+    /// Write it. `suppressed` repeats were dropped since it was last written.
+    Emit { first: bool, suppressed: u64 },
+    /// Drop it.
+    Drop,
+}
+
+/// Lets each key through at most once per window and counts what it drops.
+struct LineThrottle {
+    window: Duration,
+    seen: std::collections::HashMap<String, (std::time::Instant, u64)>,
+}
+
+impl LineThrottle {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            seen: std::collections::HashMap::new(),
+        }
+    }
+
+    fn admit(&mut self, key: &str, now: std::time::Instant) -> Throttle {
+        match self.seen.get_mut(key) {
+            None => {
+                self.seen.insert(key.to_string(), (now, 0));
+                Throttle::Emit {
+                    first: true,
+                    suppressed: 0,
+                }
+            }
+            Some((since, dropped)) if now.duration_since(*since) >= self.window => {
+                let suppressed = *dropped;
+                *since = now;
+                *dropped = 0;
+                Throttle::Emit {
+                    first: false,
+                    suppressed,
+                }
+            }
+            Some((_, dropped)) => {
+                *dropped += 1;
+                Throttle::Drop
+            }
+        }
+    }
 }
 
 /// Whether an etcd exit ends supervision as a clean shutdown.
@@ -243,6 +351,13 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
+            Err(e) if is_name_collision(&e) => {
+                // A configuration error no retry can fix. The refusal was
+                // already logged and reported; exit so the deployment shows
+                // the crash with that message as its last words.
+                error!("{e}");
+                std::process::exit(1);
+            }
             Err(e) => {
                 // Always send telemetry for actual errors (not just "not ready")
                 telemetry.send(TelemetryEvent::EtcdStartupFailed {
@@ -268,18 +383,46 @@ async fn main() -> Result<()> {
         // reader must keep draining or etcd would block on a full stderr pipe.
         let corruption_detected = Arc::new(AtomicBool::new(false));
         let removed_member_detected = Arc::new(AtomicBool::new(false));
+        let unknown_member_detected = Arc::new(AtomicBool::new(false));
         let stderr_reader = child.stderr.take().map(|stderr| {
             let corrupt_flag = Arc::clone(&corruption_detected);
             let removed_flag = Arc::clone(&removed_member_detected);
+            let unknown_flag = Arc::clone(&unknown_member_detected);
             tokio::spawn(async move {
                 let mut stderr_out = tokio::io::stderr();
                 let mut lines = BufReader::new(stderr).lines();
+                let mut gateway_noise = LineThrottle::new(GATEWAY_NOISE_WINDOW);
                 while let Ok(Some(line)) = lines.next_line().await {
                     if is_raft_corruption_line(&line) {
                         corrupt_flag.store(true, Ordering::Relaxed);
                     }
                     if is_removed_member_line(&line) {
                         removed_flag.store(true, Ordering::Relaxed);
+                    }
+                    if is_unknown_member_line(&line) {
+                        unknown_flag.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(key) = gateway_noise_key(&line) {
+                        match gateway_noise.admit(key, std::time::Instant::now()) {
+                            Throttle::Drop => continue,
+                            Throttle::Emit { first, suppressed } => {
+                                if suppressed > 0 {
+                                    info!(
+                                        repeats = suppressed,
+                                        window_secs = GATEWAY_NOISE_WINDOW.as_secs(),
+                                        line = %key,
+                                        "etcd gRPC gateway repeated this line; repeats suppressed"
+                                    );
+                                }
+                                if first {
+                                    info!(
+                                        line = %key,
+                                        window_secs = GATEWAY_NOISE_WINDOW.as_secs(),
+                                        "etcd's gRPC gateway logs this line each time the server ends a client stream; it is written at most once per window from now on"
+                                    );
+                                }
+                            }
+                        }
                     }
                     // Tee to our stderr so etcd's logs still reach the container.
                     let _ = stderr_out.write_all(format!("{}\n", line).as_bytes()).await;
@@ -292,11 +435,25 @@ async fn main() -> Result<()> {
         // directly, which ensures we crash and recover on fatal errors (promotion
         // exhaustion, health check errors). On restart, clean_stale_data() will
         // clear incomplete bootstrap data.
-        let monitor_config = Config::from_env()?;
+        let mut monitor_config = Config::from_env()?;
+        if is_leader && params.joined_as_learner {
+            // The bootstrap leader rejoined the cluster its siblings kept. Its
+            // own ETCD_INITIAL_CLUSTER may name it alone, and etcd serves
+            // member list and promote on voting members only: the monitor
+            // reaches them through the membership the join returned.
+            monitor_config.initial_cluster = params.initial_cluster.clone();
+        }
         let monitor_telemetry = telemetry.clone();
         let joined_as_learner = params.joined_as_learner;
+        let member_id = params.member_id.clone();
         let monitor_handle = tokio::spawn(async move {
-            monitor_and_mark_bootstrap(&monitor_config, joined_as_learner, monitor_telemetry).await
+            monitor_and_mark_bootstrap(
+                &monitor_config,
+                joined_as_learner,
+                member_id,
+                monitor_telemetry,
+            )
+            .await
         });
 
         let defrag_config = Config::from_env()?;
@@ -356,6 +513,7 @@ async fn main() -> Result<()> {
         }
         let was_corrupt = corruption_detected.load(Ordering::Relaxed);
         let was_removed_member = removed_member_detected.load(Ordering::Relaxed);
+        let was_unknown_member = unknown_member_detected.load(Ordering::Relaxed);
 
         if let Some(sig) = stop_signal {
             // A requested stop ends supervision with etcd's own status — never
@@ -396,7 +554,7 @@ async fn main() -> Result<()> {
                     });
                 }
             }
-        } else if marker_exists && (was_corrupt || was_removed_member) {
+        } else if marker_exists && (was_corrupt || was_removed_member || was_unknown_member) {
             // A fully-bootstrapped member whose data dir is unrecoverable — raft
             // WAL corrupt, or the member identity in the dir was removed from the
             // cluster — fails identically on every start, so retrying the same
@@ -408,10 +566,12 @@ async fn main() -> Result<()> {
             // recovery path (remove stale member → re-add as learner → re-sync).
             let reason = if was_corrupt {
                 "raft log corrupted/truncated; quorum intact on peers"
+            } else if was_unknown_member {
+                "local data dir holds a cluster its peers are not members of; quorum intact on peers"
             } else {
                 "member removed from cluster; local data dir orphaned; quorum intact on peers"
             };
-            match check_existing_cluster(&config.initial_cluster, &config.etcd_name).await {
+            match find_existing_cluster(&config).await {
                 Ok(Some(_)) => {
                     warn!(reason, "etcd data dir unrecoverable with a healthy peer cluster - wiping data dir to re-clone as a fresh member");
                     // Clear data FIRST; remove marker only on success. If clear fails,
@@ -466,9 +626,90 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        exit_code_for, exit_is_clean, is_healthcheck_invocation, is_raft_corruption_line,
-        is_removed_member_line,
+        exit_code_for, exit_is_clean, gateway_noise_key, is_healthcheck_invocation,
+        is_raft_corruption_line, is_removed_member_line, is_unknown_member_line, LineThrottle,
+        Throttle,
     };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn gateway_send_eof_line_is_recognised_with_or_without_timestamp() {
+        let line = "2026/10/13 11:42:27 ERROR: Failed to send request: EOF";
+        assert_eq!(
+            gateway_noise_key(line),
+            Some("ERROR: Failed to send request: EOF")
+        );
+        assert_eq!(
+            gateway_noise_key("ERROR: Failed to send request: EOF"),
+            Some("ERROR: Failed to send request: EOF")
+        );
+        assert_eq!(
+            gateway_noise_key("2026/10/13 11:42:27 ERROR: Failed to terminate client stream: EOF"),
+            Some("ERROR: Failed to terminate client stream: EOF")
+        );
+    }
+
+    #[test]
+    fn only_the_gateway_stream_lines_are_throttled() {
+        assert_eq!(
+            gateway_noise_key("2026/10/13 11:42:27 ERROR: Failed to decode request: bad json"),
+            None
+        );
+        assert_eq!(
+            gateway_noise_key("2026/10/13 11:42:27 WARNING: Failed to send request: EOF"),
+            None
+        );
+        assert_eq!(
+            gateway_noise_key(r#"{"level":"warn","msg":"Failed to send request: EOF"}"#),
+            None
+        );
+        assert_eq!(
+            gateway_noise_key("panic: tocommit(7) is out of range"),
+            None
+        );
+        assert_eq!(gateway_noise_key(""), None);
+    }
+
+    #[test]
+    fn throttle_lets_one_line_per_window_through_and_counts_the_rest() {
+        let mut t = LineThrottle::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let key = "ERROR: Failed to send request: EOF";
+        assert_eq!(
+            t.admit(key, t0),
+            Throttle::Emit {
+                first: true,
+                suppressed: 0
+            }
+        );
+        // Twice every 50 ms for the rest of the minute: all dropped.
+        let mut dropped = 0;
+        for i in 1..2400u64 {
+            assert_eq!(
+                t.admit(key, t0 + Duration::from_millis(i * 25)),
+                Throttle::Drop
+            );
+            dropped += 1;
+        }
+        assert_eq!(
+            t.admit(key, t0 + Duration::from_secs(60)),
+            Throttle::Emit {
+                first: false,
+                suppressed: dropped
+            }
+        );
+        // A different message has its own window.
+        assert_eq!(
+            t.admit(
+                "ERROR: Failed to terminate client stream: EOF",
+                t0 + Duration::from_secs(61)
+            ),
+            Throttle::Emit {
+                first: true,
+                suppressed: 0
+            }
+        );
+    }
 
     #[test]
     fn healthcheck_mode_is_the_first_argument_only() {
@@ -549,6 +790,22 @@ mod tests {
         ));
         assert!(!is_removed_member_line(
             "removing member 83132ee335828269 from cluster"
+        ));
+    }
+
+    #[test]
+    fn matches_the_unknown_member_panic() {
+        assert!(is_unknown_member_line(
+            r#"{"level":"panic","ts":"2026-11-19T04:55:52.351882Z","caller":"membership/cluster.go:503","msg":"failed to update; member unknown","cluster-id":"702dc19dfaa5a3a6","local-member-id":"cf1d3e91c2a2cd26","unknown-remote-peer-id":"e942d1ad9b554187"}"#
+        ));
+        assert!(is_unknown_member_line(
+            "panic: failed to update; member unknown [recovered]"
+        ));
+        assert!(!is_unknown_member_line(
+            r#"{"level":"warn","msg":"request sent was ignored by remote peer due to cluster ID mismatch"}"#
+        ));
+        assert!(!is_unknown_member_line(
+            "panic: tocommit(7) is out of range [lastIndex(3)]. Was the raft log corrupted, truncated, or lost?"
         ));
     }
 

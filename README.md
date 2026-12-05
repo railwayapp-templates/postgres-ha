@@ -12,6 +12,7 @@ This template deploys a production-ready, highly-available PostgreSQL cluster on
 - **Automatic recovery** - failed nodes rejoin as replicas
 - **Health monitoring** - Patroni REST API for cluster status
 - **Multi-version support** - PostgreSQL 14, 15, 16, 17, and 18
+- **pgvector, PostGIS and pgaudit** bundled (pgaudit opt-in, see [Extensions](#extensions))
 
 ## Architecture
 
@@ -232,14 +233,17 @@ one of these conditions holds:
    in `pg_backup_start`/`pg_backup_stop` and waits for the closing WAL
    to archive before declaring success, so a broken `archive_command`
    fails the backup loudly instead of producing an unrestorable base.
-2. **Gap recovery** — either the archive-push wrapper dropped a segment
-   (touches `$PGDATA/.pgbackrest_gap_pending`) or
-   `pg_stat_archiver.failed_count` grew since the last full. Once
-   archive failures have been quiescent for
-   `WAL_BACKUP_GAP_RESOLVED_GRACE_SECONDS` (default 300s), runs a fresh
-   full so the PITR window resumes from the new base. The dropped
-   segment itself remains unrestorable; everything from the new base
-   forward is.
+2. **Gap recovery** — WAL is missing from the bucket: either a segment
+   was dropped (by the archive-push wrapper or by pgBackRest's
+   `archive-push-queue-max`; both touch
+   `$PGDATA/.pgbackrest_gap_pending`) or the bucket has fallen
+   `WAL_LAG_GAP_THRESHOLD_SEGMENTS` behind what Postgres handed off. Once
+   the bucket receives WAL again, runs a differential so the PITR window
+   resumes from a new restore point. The dropped segment itself remains
+   unrestorable; everything from the new backup forward is. An
+   `archive_command` failure that Postgres retries successfully
+   (`pg_stat_archiver.failed_count` grows, nothing is dropped) loses no
+   WAL and triggers no backup.
 3. **Periodic** — `WAL_BACKUP_FULL_INTERVAL_HOURS` (default 168 h /
    weekly) for fulls, `WAL_BACKUP_DIFF_INTERVAL_HOURS` (default 24 h)
    for differentials. Set either to `0` to disable that schedule.
@@ -256,11 +260,16 @@ bucket-side `pgbackrest --stanza=main info --output=json` is the
 canonical source of truth; the local file is a cache that survives
 restarts.
 
-**Known gap**: pgBackRest's `archive-push-queue-max` trip drops segments
-without going through the archive-push wrapper *and* without
-incrementing `failed_count`, so neither gap signal fires. Until log
-parsing or LSN-lag detection lands, queue-max-trip gaps are sealed by
-the next periodic full rather than promptly.
+**Queue-max-trip detection**: pgBackRest's `archive-push-queue-max` trip
+drops segments and reports them to Postgres as archived. The archive-push
+wrapper sees the drop in pgBackRest's output and touches the gap marker.
+The backup watcher also checks independently, which covers an async
+worker that is wedged without dropping anything: every poll
+(`WAL_BACKUP_POLL_INTERVAL_SECONDS`, default 60s) it compares
+`pg_stat_archiver.last_archived_wal` against the repo's archived
+high-water mark (`pgbackrest info --output=json`); once the lag reaches
+`WAL_LAG_GAP_THRESHOLD_SEGMENTS` (default 32 ≈ 512 MiB) it enters gap
+recovery the same way a wrapper drop does.
 
 ### Per-cluster archive paths
 
@@ -484,6 +493,37 @@ Control-plane credentials (see [Control-plane authentication](#control-plane-aut
 | `PATRONI_RESTAPI_USERNAME` | Postgres nodes | Username for the above (default: the superuser name). |
 | `ETCD_ROOT_PASSWORD` | etcd nodes | etcd enables authentication with a `root` user holding this password. The template sets it to the cluster's superuser password. |
 | `PATRONI_ETCD3_USERNAME` / `PATRONI_ETCD3_PASSWORD` | Postgres nodes | Credential Patroni presents to etcd (default: `root` / the superuser password). |
+
+### Extensions
+
+Besides Postgres's contrib modules, the image ships pgvector, PostGIS and
+pgaudit (PGDG's `postgresql-<major>-pgvector`, `postgresql-<major>-postgis-3`
+and `postgresql-<major>-pgaudit`), the same set as the standalone postgres-ssl
+image. Each is a `CREATE EXTENSION` away on the primary (`vector`, `postgis`,
+`pgaudit`), from psql or the dashboard's Extensions card. Replicas need no
+step: the catalog replicates and every member's image carries the library.
+
+pgaudit refuses to load any way but `shared_preload_libraries`, so the image
+preloads it next to `pg_stat_statements`. It does so per member: at boot each
+member reads the DCS list and writes that list plus the image libraries into
+its own `patroni.yml` (`postgresql.parameters`, which Patroni gives precedence
+over DCS). DCS itself is seeded with `pg_stat_statements` alone and is never
+given pgaudit, because a member still running an older image (mid rolling
+redeploy, during the PITR enable flow, or pinned to an older tag) reads the
+DCS list and would refuse to start on a library its image lacks. Preloaded
+with `pgaudit.log` unset it logs nothing and costs nothing; turning auditing
+on is
+
+```bash
+psql -c "CREATE EXTENSION pgaudit"            # on the primary; the catalog replicates
+patronictl -c /etc/patroni/patroni.yml edit-config --force -p "pgaudit.log=ddl, role"
+```
+
+`pgaudit.log` is reload-scoped, so Patroni applies it without a restart.
+Audit lines land in each member's server log. To add a library of your own,
+put it in the DCS list (`patronictl edit-config -p
+"shared_preload_libraries=pg_stat_statements,<yours>"`); each member loads it,
+with the image libraries appended, on its next boot (a redeploy).
 
 ### Scaling HAProxy
 
@@ -776,8 +816,100 @@ This template supports PostgreSQL 14, 15, 16, 17, and 18. To upgrade:
 
 - All passwords are auto-generated and encrypted at rest
 - Private networking isolates cluster from public internet
-- SSL enabled by default for PostgreSQL connections
+- SSL enabled by default for PostgreSQL connections; see [TLS certificates](#tls-certificates) for verifying the server
 - Recommend enabling Railway's 2FA for project access
+
+### TLS certificates
+
+Each Postgres member keeps its own certificate authority (`root.crt`,
+`root.key`) and a server certificate signed by it in
+`/var/lib/postgresql/data/certs`. `init-ssl.sh` runs before Patroni on every
+boot and keeps them right. It is the same logic as
+[postgres-ssl](https://github.com/railwayapp-templates/postgres-ssl#certificates).
+
+The server certificate names:
+
+| Name | Source |
+| --- | --- |
+| `localhost` | always |
+| the member's private domain | `RAILWAY_PRIVATE_DOMAIN` |
+| the member's public TCP proxy domain, if it has one | `RAILWAY_TCP_PROXY_DOMAIN` |
+| anything else | `SSL_CERT_EXTRA_SANS`, comma- or space-separated hostnames or IP addresses |
+
+It is issued again when it expires within 30 days, when those names change,
+or when it was issued by an older image (those were marked as a CA, which
+rustls refuses in a server certificate). A new server certificate is signed
+by the CA already on the volume, so a client that holds `root.crt` keeps
+verifying the member. The CA is replaced only when it is missing, damaged or
+within 30 days of expiry. `SSL_CERT_DAYS` (820) and `SSL_CA_DAYS` (3650) set
+the lifetimes.
+
+**Verifying through HAProxy.** HAProxy and the TCP proxy forward bytes, so a
+client that connects to HAProxy ends its TLS session at whichever member is
+the primary. For `sslmode=verify-full` through HAProxy's hostnames:
+
+1. Set `SSL_CERT_EXTRA_SANS` on every member to the names clients dial, for
+   example `${{Postgres HA.RAILWAY_PRIVATE_DOMAIN}},${{Postgres HA.RAILWAY_TCP_PROXY_DOMAIN}}`
+   (`Postgres HA` is the HAProxy service in the template), and redeploy the
+   members.
+2. Give the client every member's `root.crt` in one file. Each member has its
+   own CA, and after a failover the client meets a different one. libpq reads
+   all the certificates in `sslrootcert`.
+
+A member's `root.crt` is public. Read it from a shell in the member
+(`cat /var/lib/postgresql/data/certs/root.crt`) or with
+`SELECT pg_read_file('/var/lib/postgresql/data/certs/root.crt')` while
+connected to that member. Every boot logs its sha256 fingerprint.
+
+### Post-quantum key exchange
+
+Traffic recorded today can be decrypted later by whoever breaks its key
+exchange, and a quantum computer breaks every classical one. On PostgreSQL 18
+and newer every member offers the hybrid groups first
+(`ssl_groups = 'X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1'`,
+a local Patroni parameter of each member):
+
+- A client that supports a hybrid group gets it (libpq and other clients
+  built on OpenSSL 3.5 or newer, for instance), also when its first key share
+  is a classical one. `SecP384r1MLKEM1024` (P-384 + ML-KEM-1024) is the pair
+  NSA's CNSA 2.0 sizes call for. HAProxy and the TCP proxy forward bytes, so
+  this holds through them.
+- A classical client gets `X25519`, `secp384r1` (CNSA 1.0) or `prime256v1`,
+  whichever it offers. Nothing a client could use before is removed.
+- An existing cluster gets it member by member as each one redeploys.
+
+`SSL_GROUPS` on a member replaces its list; `SSL_GROUPS=X25519:prime256v1` is
+the previous behaviour. A value the image's OpenSSL does not accept is ignored
+with a warning, and so is one with a `?name` or `-name` entry: either can leave
+the member with no group, and then every TLS connection fails.
+
+An `ssl_groups` set for the whole cluster in DCS
+(`patronictl edit-config -p ssl_groups=...`) is left alone: a member that finds
+one at boot does not render its own, so the DCS list applies. A member picks up
+a DCS list set after it booted on its next restart. `SSL_GROUPS` on a member
+still wins over DCS. A member that boots while etcd does not answer cannot
+read DCS and offers the image's list until its next restart.
+
+PostgreSQL 17 and older cannot offer a hybrid
+(`ssl_ecdh_curve` takes one elliptic curve) and keep `prime256v1` unless
+`SSL_GROUPS` names one curve: `SSL_GROUPS=secp384r1` sets
+`ssl_ecdh_curve = 'secp384r1'` (CNSA 1.0). It is not the default because a
+client that does not offer P-384 is then refused.
+A name that is not an elliptic curve under its OpenSSL name (`X25519`, a
+hybrid group, `P-384`) is ignored with a warning: Postgres would not start on
+it.
+
+### Certificate keys
+
+Keys are ECDSA P-384 and signatures SHA-384, as NSA's CNSA 1.0 asks
+(RSA-2048 and SHA-256 fall short of it). A member created by an older image
+keeps its RSA CA, so the `root.crt` clients already hold keeps working; its
+server certificate is re-issued with a P-384 key, signed by that CA, on the
+next boot (telemetry reason `key`). A new CA is P-384.
+
+A TLS 1.2 client must offer P-384 among its curves to accept a P-384
+certificate. Every common driver does; one limited to P-256 on TLS 1.2 is
+refused and needs TLS 1.3 or P-384 enabled.
 
 ### Control-plane authentication
 
