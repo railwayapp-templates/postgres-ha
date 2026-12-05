@@ -110,6 +110,12 @@ async fn main() -> Result<()> {
         standalone_pitr::run_sidecar(pgdata()).await;
         return Ok(());
     }
+    // docker-entrypoint runs this binary once, as postgres, right after a
+    // standalone initdb (postgres-patroni/standalone-initdb-hook.sh).
+    if env::args().nth(1).as_deref() == Some(standalone_pitr::INITDB_HOOK_ARG) {
+        let _guard = init_logging("standalone-initdb");
+        return standalone_pitr::initdb_hook(&pgdata());
+    }
 
     let _guard = init_logging("postgres-wrapper");
 
@@ -386,7 +392,11 @@ async fn main() -> Result<()> {
             }
         }
 
+        // Client variables a service may carry for its own apps: the
+        // server's helpers (stanza-create, the watcher's psql probes) must
+        // reach the local server, not wherever these point.
         env::remove_var("PGHOST");
+        env::remove_var("PGHOSTADDR");
         env::remove_var("PGPORT");
 
         let mut args: Vec<String> = env::args().skip(1).collect();
@@ -422,7 +432,6 @@ async fn main() -> Result<()> {
         // the server starts. Non-fatal by construction: on any problem it
         // returns no flags and no sidecar, and the boot is today's boot.
         let pitr = standalone_pitr::prepare(&pgdata, &volume_root(), &args, &telemetry);
-        args.extend(pitr.extra_args.iter().cloned());
 
         info!("Starting standalone PostgreSQL...");
 
