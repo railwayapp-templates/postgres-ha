@@ -730,9 +730,8 @@ PRE
 # (backup_type=...) and styles the field with ANSI escapes by default,
 # so naive `grep "field=value.*message"` loses the line. Strip ANSI
 # first, then match the two substrings independently.
-# Both watchers: this image's in Patroni mode ("backup completed
-# backup_type=full") and postgres-ssl's in standalone mode ("backup
-# --type=full completed").
+# Both watchers: Patroni mode's ("backup completed backup_type=full") and
+# standalone mode's ("backup --type=full completed").
 count_watcher_backup_logs() {
   local container="$1" want_type="$2"
   docker logs "$container" 2>&1 \
@@ -5588,7 +5587,7 @@ t_upgrade_lock_standalone_lifetime() {
   docker volume create "$vol" >/dev/null
 
   # Standalone mode: PATRONI_ENABLED unset, the wrapper hands off to
-  # postgres-ssl's entrypoint (see t_standalone_is_postgres_ssl). PGDATA is set to the dedicated subdir the Railway
+  # the standalone entrypoint (see t_standalone_boots_a_postgres_ssl_volume). PGDATA is set to the dedicated subdir the Railway
   # template stamps (the image itself inherits PGDATA=<volume root> from the
   # official postgres base, and on THAT layout the first boot deliberately
   # skips the lock — creating the lock file pre-initdb would abort initdb).
@@ -5670,7 +5669,7 @@ t_upgrade_lock_standalone_lifetime() {
     ko "$t" "runtime did not refuse to boot while a job held the lock (exited=$exited rc=$rc)"
     return
   fi
-  # Standalone on this image is postgres-ssl's wrapper, which names the job
+  # Standalone on this image is wrapper.sh, which names the job
   # in its own words; the Rust wrapper's refusal (Patroni mode, and a volume
   # Patroni managed) says "held by another process".
   if ! echo "$logs" | grep -qE "held by another process|A major version upgrade job is currently running against this volume"; then
@@ -7144,16 +7143,15 @@ _boot_standalone_on_volume() {
   return 1
 }
 
-# A standalone service on this image IS postgres-ssl: the image is built
-# FROM postgres-ssl, and whenever PATRONI_ENABLED is not "true"
-# postgres-wrapper hands the whole boot to that image's own entrypoint. So a
-# database created and run by postgres-ssl moves onto this image and back
-# without noticing, and everything postgres-ssl's suite proves of its
-# wrapper holds here.
-t_standalone_is_postgres_ssl() {
-  local t=t_standalone_is_postgres_ssl
+# Standalone mode (anything but PATRONI_ENABLED=true) is one implementation:
+# wrapper.sh, under tini, with PATRONI_ENABLED alone selecting it. It is the
+# stack the postgres-ssl image runs, so a database created and run by
+# postgres-ssl (every standalone database before this image took over) moves
+# onto this image and back without noticing.
+t_standalone_boots_a_postgres_ssl_volume() {
+  local t=t_standalone_boots_a_postgres_ssl_volume
   local ssl_image="ghcr.io/railwayapp-templates/postgres-ssl:${PG_VERSION}"
-  local vol="sassl-vol-${PG_VERSION}" n="sassl-pg-${PG_VERSION}" out f
+  local vol="sassl-vol-${PG_VERSION}" n="sassl-pg-${PG_VERSION}" out
   give_up() { ko "$t" "$1"; fail_dump "$t" "$n"; docker rm -f "$n" >/dev/null 2>&1; docker volume rm -f "$vol" >/dev/null 2>&1; }
   # $1 = image: boot it on the volume the way the standalone template does.
   boot() {
@@ -7174,45 +7172,31 @@ t_standalone_is_postgres_ssl() {
   docker pull -q "$ssl_image" >/dev/null || { ko "$t" "could not pull $ssl_image"; return; }
   new_volume "$vol"
 
-  # The stack this image runs standalone is that image's, byte for byte.
-  for f in /usr/local/bin/wrapper.sh /usr/local/bin/pgbackrest-backup-watcher.sh \
-           /docker-entrypoint-initdb.d/init-ssl.sh /docker-entrypoint-initdb.d/99-pgbackrest-init.sh; do
-    out=$(docker run --rm --entrypoint sha256sum "$IMAGE" "$f" | cut -d' ' -f1)
-    if ! assert_eq "$out" "$(docker run --rm --entrypoint sha256sum "$ssl_image" "$f" | cut -d' ' -f1)" "$f must be postgres-ssl's own file"; then
-      give_up ""; return
-    fi
-  done
-  out=$(docker run --rm --entrypoint sha256sum "$IMAGE" /usr/local/lib/postgres-ssl/pgbackrest-archive-push-wrapper.sh | cut -d' ' -f1)
-  if ! assert_eq "$out" "$(docker run --rm --entrypoint sha256sum "$ssl_image" /usr/local/bin/pgbackrest-archive-push-wrapper.sh | cut -d' ' -f1)" "postgres-ssl's archive wrapper must be the one copied in"; then
-    give_up ""; return
-  fi
-
-  # archive_command names one path for both stacks; it must reach the stack
-  # that is running. (A throwaway container: the wrapper it reaches has
-  # nothing to push and nothing to break.)
+  # archive_command names one path for both modes; PATRONI_ENABLED alone
+  # decides which mode's wrapper it reaches, whatever is on the volume. (A
+  # throwaway container: the wrapper it reaches has nothing to push and
+  # nothing to break.)
   local dispatch='cd /tmp && mkdir -p d && cd d && { [ -z "$TOUCH" ] || touch patroni.dynamic.json; } && PGDATA=/tmp/d sh -x /usr/local/bin/pgbackrest-archive-push-wrapper.sh x 2>&1 | grep -m1 "exec /usr/local/lib/"'
   out=$(docker run --rm --entrypoint sh "$IMAGE" -c "$dispatch")
-  assert_contains "$out" "/usr/local/lib/postgres-ssl/" "standalone on a never-HA volume archives with postgres-ssl's wrapper" || { give_up ""; return; }
-  # PATRONI_ENABLED alone decides: a volume a cluster left behind is
-  # standalone like any other.
+  assert_contains "$out" "/usr/local/lib/postgres-standalone/" "standalone archives with the standalone wrapper" || { give_up ""; return; }
   out=$(docker run --rm --entrypoint sh -e TOUCH=1 "$IMAGE" -c "$dispatch")
-  assert_contains "$out" "/usr/local/lib/postgres-ssl/" "standalone on a volume Patroni managed archives with postgres-ssl's wrapper too" || { give_up ""; return; }
+  assert_contains "$out" "/usr/local/lib/postgres-standalone/" "standalone on a volume a cluster left behind archives with the standalone wrapper too" || { give_up ""; return; }
   out=$(docker run --rm --entrypoint sh -e PATRONI_ENABLED=true "$IMAGE" -c "$dispatch")
-  assert_contains "$out" "/usr/local/lib/postgres-ha/" "Patroni mode archives with this image's wrapper" || { give_up ""; return; }
+  assert_contains "$out" "/usr/local/lib/postgres-ha/" "Patroni mode archives with its own wrapper" || { give_up ""; return; }
 
   # A database created and run by postgres-ssl.
   boot "$ssl_image" || { give_up "postgres-ssl never became ready"; return; }
   sql "CREATE TABLE moved(id int primary key, note text); INSERT INTO moved SELECT g, md5(g::text) FROM generate_series(1,1000) g; CREATE INDEX ON moved(note)" >/dev/null
   docker stop -t 30 "$n" >/dev/null
 
-  # The same volume on this image: postgres-ssl's entrypoint is PID 1.
+  # The same volume on this image: the standalone entrypoint is PID 1.
   boot "$IMAGE" || { give_up "this image never became ready on the postgres-ssl volume"; return; }
   out=$(docker exec "$n" sh -c 'tr "\0" " " < /proc/1/cmdline')
-  assert_contains "$out" "/usr/bin/tini -g -- /usr/local/bin/wrapper.sh postgres" "PID 1 must be postgres-ssl's entrypoint" || { give_up ""; return; }
+  assert_contains "$out" "/usr/bin/tini -g -- /usr/local/bin/wrapper.sh postgres" "PID 1 must be the standalone entrypoint" || { give_up ""; return; }
   assert_eq "$(sql "SELECT count(*) FROM moved")" "1000" "the data postgres-ssl wrote must be there" || { give_up ""; return; }
   assert_eq "$(sql "SET enable_seqscan = off; SELECT id FROM moved WHERE note = md5('777')" | tail -1)" "777" "its index must answer" || { give_up ""; return; }
-  # postgres-ssl's wrapper raises max_connections on a database it finds.
-  assert_eq "$(sql "SHOW max_connections")" "500" "postgres-ssl's wrapper must have run its boot steps" || { give_up ""; return; }
+  # wrapper.sh raises max_connections on a database it finds.
+  assert_eq "$(sql "SHOW max_connections")" "500" "wrapper.sh must have run its boot steps" || { give_up ""; return; }
   sql "INSERT INTO moved VALUES (1001, 'written on the HA image')" >/dev/null
   docker stop -t 30 "$n" >/dev/null
 
@@ -7515,11 +7499,11 @@ t_standalone_revert_resumes_archiving_and_backups() {
     fail_dump "$t" "$sa"
     docker rm -f "$sa" >/dev/null 2>&1; teardown_scope "$scope"; return
   fi
-  # Standalone is postgres-ssl's entrypoint, on a reverted volume too, and
-  # the backup watcher is that image's.
-  if ! logs_contain "$sa" "Standalone mode: running postgres-ssl's entrypoint" \
+  # Standalone is wrapper.sh, on a reverted volume too, with its own backup
+  # watcher.
+  if ! logs_contain "$sa" "Standalone mode: running the standalone entrypoint" \
     || ! logs_contain "$sa" "pgbackrest-watcher: starting"; then
-    ko "$t" "the reverted leader did not boot postgres-ssl's entrypoint and its backup watcher"
+    ko "$t" "the reverted leader did not boot the standalone entrypoint and its backup watcher"
     fail_dump "$t" "$sa"
     docker rm -f "$sa" >/dev/null 2>&1; teardown_scope "$scope"; return
   fi
@@ -8590,7 +8574,7 @@ ALL_TESTS=(
   # archives and takes its first full
   t_standalone_revert_resumes_archiving_and_backups
   t_standalone_fresh_volume_archives_and_backs_up
-  t_standalone_is_postgres_ssl
+  t_standalone_boots_a_postgres_ssl_volume
   # etcd wrapper: removed-member refusal wipes + re-joins within one wrapper
   # lifetime, whichever exit code the refusing run produced
   t_etcd_removed_member_wipe_rejoin

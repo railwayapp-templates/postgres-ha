@@ -20,31 +20,31 @@ use std::time::Duration;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
-const INIT_SSL_SCRIPT: &str = "/usr/local/lib/postgres-ha/init-ssl.sh";
+const INIT_SSL_SCRIPT: &str = "/docker-entrypoint-initdb.d/init-ssl.sh";
 
-/// postgres-ssl's entrypoint, exactly as that image declares it. This image
-/// is built FROM postgres-ssl, so the stack is that image's own.
-const POSTGRES_SSL_ENTRYPOINT: [&str; 4] =
-    ["/usr/bin/tini", "-g", "--", "/usr/local/bin/wrapper.sh"];
+/// The standalone entrypoint: wrapper.sh (postgres-patroni/standalone/)
+/// under tini, the way the standalone Postgres image has always run it.
+const STANDALONE_ENTRYPOINT: [&str; 4] = ["/usr/bin/tini", "-g", "--", "/usr/local/bin/wrapper.sh"];
 
 /// argv[1] that turns postgres-wrapper into the orphan-slot reaper that runs
 /// beside a standalone server on a volume a cluster left behind.
 const ORPHAN_SLOT_REAPER_ARG: &str = "--reap-orphan-slots";
 
 /// `# managed by pgbackrest-recovery (patroni-runner)`: the tail that tells
-/// a recovery patroni-runner staged from one postgres-ssl's wrapper staged.
+/// a recovery patroni-runner staged from one the standalone wrapper staged.
 const PATRONI_STAGED_PITR_MARK: &str = "(patroni-runner)";
 
 /// Standalone mode: everything but `PATRONI_ENABLED=true`.
 ///
-/// One variable decides the mode, and standalone IS postgres-ssl: the boot
-/// is handed, whole, to that image's entrypoint. Archive, backups and
-/// restore, the major-upgrade guards and the work after one, collation
-/// repair, the volume locks, log routing: all of it is postgres-ssl's code,
-/// with postgres-ssl's messages, whatever the volume's history.
+/// One variable decides the mode, and standalone has one implementation:
+/// wrapper.sh, the standalone Postgres image's entrypoint, which lives in
+/// this repository (postgres-patroni/standalone/). The boot is handed to it
+/// whole: archive, backups and restore, the major-upgrade guards and the
+/// work after one, collation repair, the volume locks, log routing,
+/// whatever the volume's history.
 ///
 /// The only thing done here first is clearing what a CLUSTER left on the
-/// volume and postgres-ssl has no reason to know about (a revert to
+/// volume and a standalone server has no reason to know about (a revert to
 /// standalone boots exactly this way):
 /// - a recovery patroni-runner staged and never finished is refused: its
 ///   restore_command points at configuration only patroni-runner renders;
@@ -59,7 +59,7 @@ const PATRONI_STAGED_PITR_MARK: &str = "(patroni-runner)";
 ///   the server (see orphan_slots.rs).
 ///
 /// On a volume no cluster touched, none of that finds anything to do.
-fn exec_postgres_ssl() -> Result<()> {
+fn exec_standalone() -> Result<()> {
     let pgdata = pgdata();
     let volume_root = volume_root();
     let was_patroni_managed = orphan_slots::pgdata_was_patroni_managed(&pgdata);
@@ -74,8 +74,8 @@ fn exec_postgres_ssl() -> Result<()> {
     if Path::new(&standby_signal).exists() || Path::new(&initdb_marker).exists() {
         // Both files belong to a server that may still be shutting down in
         // the container this one replaces: wait for it the way every boot
-        // does. Released before the handoff; postgres-ssl's wrapper takes
-        // the same lock again for the life of the server.
+        // does. Released before the handoff; wrapper.sh takes the same lock
+        // again for the life of the server.
         let _runtime_volume_lock =
             match volume_lock::acquire_volume_runtime_lock(&volume_root, &pgdata) {
                 Ok(lock) => lock,
@@ -128,12 +128,12 @@ fn exec_postgres_ssl() -> Result<()> {
         }
     }
 
-    info!("Standalone mode: running postgres-ssl's entrypoint");
-    let err = Command::new(POSTGRES_SSL_ENTRYPOINT[0])
-        .args(&POSTGRES_SSL_ENTRYPOINT[1..])
+    info!("Standalone mode: running the standalone entrypoint (wrapper.sh)");
+    let err = Command::new(STANDALONE_ENTRYPOINT[0])
+        .args(&STANDALONE_ENTRYPOINT[1..])
         .args(&args)
         .exec();
-    Err(anyhow!("Failed to exec postgres-ssl's entrypoint: {}", err))
+    Err(anyhow!("Failed to exec the standalone entrypoint: {}", err))
 }
 
 /// Whether to pin `wal_level=logical` on the server's command line: the
@@ -223,7 +223,7 @@ async fn check_and_generate_ssl(telemetry: &Telemetry) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // exec_postgres_ssl starts this binary again beside a standalone server
+    // exec_standalone starts this binary again beside a standalone server
     // on a volume a cluster left behind.
     if env::args().nth(1).as_deref() == Some(ORPHAN_SLOT_REAPER_ARG) {
         let _guard = init_logging("orphan-slots");
@@ -234,10 +234,10 @@ async fn main() -> Result<()> {
     let _guard = init_logging("postgres-wrapper");
 
     // One variable decides the mode. Before anything touches the volume or
-    // takes a lock: postgres-ssl's wrapper checks the mount, takes the same
-    // locks and applies the same major-upgrade guards itself.
+    // takes a lock: wrapper.sh checks the mount, takes the same locks and
+    // applies the same major-upgrade guards itself.
     if !is_patroni_enabled() {
-        return exec_postgres_ssl();
+        return exec_standalone();
     }
 
     let telemetry = Telemetry::from_env("postgres-ha");
@@ -398,8 +398,8 @@ async fn main() -> Result<()> {
 /// at best and a boot loop at worst. Which way out is right is the
 /// OPERATOR's call, so fail-stop naming the file, never silently delete it.
 ///
-/// A `recovery.signal` WITHOUT patroni-runner's block is postgres-ssl's own
-/// restore in progress, and its wrapper finishes it: no refusal.
+/// A `recovery.signal` WITHOUT patroni-runner's block is a standalone
+/// restore in progress, and wrapper.sh finishes it: no refusal.
 fn staged_pitr_refusal(pgdata: &str) -> Option<String> {
     let recovery_signal = format!("{pgdata}/recovery.signal");
     if !Path::new(&recovery_signal).exists() {
@@ -467,9 +467,9 @@ mod tests {
     }
 
     #[test]
-    fn postgres_ssls_own_restore_in_progress_is_not_refused() {
-        // recovery.signal without patroni-runner's block: postgres-ssl's
-        // wrapper staged it and finishes it.
+    fn a_standalone_restore_in_progress_is_not_refused() {
+        // recovery.signal without patroni-runner's block: wrapper.sh staged
+        // it and finishes it.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("recovery.signal"), "").unwrap();
         assert!(staged_pitr_refusal(dir.path().to_str().unwrap()).is_none());

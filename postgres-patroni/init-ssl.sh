@@ -434,7 +434,11 @@ apply_ssl_groups() {
   # Postgres reads parameter names in any case and the "=" as optional.
   # (No pipe into grep -q: under pipefail an early match reads as a miss.)
   others=$(grep -vF "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" 2>/dev/null || true)
-  if [ -n "$setting" ] && grep -iE "^[[:space:]]*$setting([[:space:]]|=)" <<<"$others" >/dev/null; then
+  local names="$setting"
+  if [ "$setting" = ssl_groups ]; then
+    names="ssl_groups|ssl_ecdh_curve"
+  fi
+  if [ -n "$setting" ] && grep -iE "^[[:space:]]*($names)([[:space:]]|=)" <<<"$others" >/dev/null; then
     setting=""
   fi
   line=""
