@@ -118,7 +118,7 @@ fn acquire_with_wait(volume_root: &str, wait_secs: u64) -> Result<VolumeLockOutc
                 if !waited {
                     warn!(
                         wait_secs,
-                        "another container still holds this volume (overlapping deploy); \
+                        "another postgres container still holds this volume (overlapping deploy); \
                          waiting for it to shut down"
                     );
                     waited = true;
