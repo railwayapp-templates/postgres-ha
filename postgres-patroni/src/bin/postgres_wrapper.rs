@@ -17,6 +17,7 @@ use postgres_patroni::{
 };
 use std::env;
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -413,7 +414,7 @@ async fn main() -> Result<()> {
             args.push("wal_level=logical".to_string());
         }
 
-        let log_to_stdout = bool::env_parse("LOG_TO_STDOUT", false);
+        let log_to_stdout = log_to_stdout_requested(env::var("LOG_TO_STDOUT").ok().as_deref());
 
         // WAL archiving + backups when WAL_ARCHIVE_BUCKET is set: the same
         // pgBackRest stack Patroni mode runs (see standalone_pitr). After the
@@ -428,8 +429,25 @@ async fn main() -> Result<()> {
         let mut cmd = Command::new("/usr/local/bin/docker-entrypoint.sh");
         cmd.args(&args);
 
+        // LOG_TO_STDOUT moves the SERVER's log stream from stderr to stdout.
+        // Postgres writes every level it has, LOG through PANIC, to one
+        // stream, and the stream a line arrives on is what a log pipeline
+        // reads its severity from: stdout is ingested as info, stderr as
+        // error. A database that reports each checkpoint, connection and
+        // authentication on stderr fills a severity-filtered log view with
+        // lines that are not errors. The service sets the variable; nothing
+        // in this repository or the platform does. Only the server's stream
+        // moves: this wrapper's own warnings above still arrive as errors.
         if log_to_stdout {
-            cmd.stderr(Stdio::inherit());
+            info!("LOG_TO_STDOUT is set: sending the Postgres server log to stdout");
+            match std::io::stdout().as_fd().try_clone_to_owned() {
+                Ok(stdout) => {
+                    cmd.stderr(Stdio::from(stdout));
+                }
+                Err(e) => {
+                    warn!(error = %e, "could not duplicate stdout; the server log stays on stderr")
+                }
+            }
         }
 
         // Spawn docker-entrypoint as a CHILD and stay resident — never exec.
@@ -497,7 +515,10 @@ async fn main() -> Result<()> {
             match waitpid(Pid::from_raw(-1), None) {
                 Ok(WaitStatus::Exited(pid, code)) if pid == child_pid => {
                     stop_pitr_sidecar(sidecar);
-                    std::process::exit(code)
+                    std::process::exit(standalone_exit_code(
+                        code,
+                        STANDALONE_STOP_REQUESTED.load(Ordering::Relaxed),
+                    ))
                 }
                 Ok(WaitStatus::Signaled(pid, sig, _)) if pid == child_pid => {
                     stop_pitr_sidecar(sidecar);
@@ -578,7 +599,43 @@ fn stop_pitr_sidecar(sidecar: Option<Pid>) {
 /// handlers are installed. Mirrors patroni_runner's MINI_INIT_CHILD.
 static STANDALONE_CHILD: AtomicI32 = AtomicI32::new(0);
 
+/// Set once a TERM or INT reached this supervisor: the platform (or an
+/// operator) asked the server to stop. A one-shot latch, like the shell
+/// wrapper it replaces: a stop signal that never culminates in a stop still
+/// reclassifies a later unasked clean exit as requested. On Railway a stop
+/// signal is always followed by container removal, so the latch never
+/// coexists with a live server for long.
+static STANDALONE_STOP_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `LOG_TO_STDOUT`: `true` in any case, or `1`.
+fn log_to_stdout_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
+/// The container's exit code once the server's process is gone.
+///
+/// A failure code passes through: it already makes the restart policy act.
+/// A clean exit after a stop request is a clean exit. A clean exit nobody
+/// asked for (the server shut itself down because something unlinked its
+/// postmaster.pid, for one) must not read as success: with exit 0 an
+/// ON_FAILURE restart policy leaves the database down forever, so it
+/// becomes 1.
+fn standalone_exit_code(child_code: i32, stop_requested: bool) -> i32 {
+    if child_code != 0 || stop_requested {
+        return child_code;
+    }
+    warn!(
+        "postgres exited cleanly but no stop was requested; exiting nonzero so the restart policy can recover the database"
+    );
+    1
+}
+
 extern "C" fn standalone_forward(sig: nix::libc::c_int) {
+    if sig == nix::libc::SIGTERM || sig == nix::libc::SIGINT {
+        // Async-signal-safe: an atomic store.
+        STANDALONE_STOP_REQUESTED.store(true, Ordering::Relaxed);
+    }
     let pid = STANDALONE_CHILD.load(Ordering::Relaxed);
     if pid > 0 {
         // Async-signal-safe: raw kill only.
@@ -660,6 +717,28 @@ mod tests {
         assert!(!postgresql_conf_has_ssl_directive(
             "ssl_cert_file = '/etc/ssl/server.crt'"
         ));
+    }
+
+    #[test]
+    fn log_to_stdout_takes_true_in_any_case_or_one() {
+        for on in ["true", "TRUE", "True", "1"] {
+            assert!(log_to_stdout_requested(Some(on)), "{on}");
+        }
+        for off in ["", "false", "0", "yes", "on", " true"] {
+            assert!(!log_to_stdout_requested(Some(off)), "{off:?}");
+        }
+        assert!(!log_to_stdout_requested(None));
+    }
+
+    #[test]
+    fn a_clean_exit_nobody_asked_for_is_a_failure() {
+        // Unasked clean exit: nonzero, so the restart policy recovers it.
+        assert_eq!(standalone_exit_code(0, false), 1);
+        // A requested stop stays a clean exit.
+        assert_eq!(standalone_exit_code(0, true), 0);
+        // Failure codes pass through either way.
+        assert_eq!(standalone_exit_code(137, false), 137);
+        assert_eq!(standalone_exit_code(2, true), 2);
     }
 
     #[test]

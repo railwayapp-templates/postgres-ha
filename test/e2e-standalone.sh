@@ -6287,10 +6287,6 @@ ALL_TESTS=(
 # Tests standalone mode still fails, with what is missing. One line per
 # test: closing a gap means making it pass and deleting its line.
 PENDING_TESTS=(
-  # Supervisor: LOG_TO_STDOUT is a no-op, an unasked clean exit returns 0, the runtime-lock wait is worded differently.
-  t_log_to_stdout_moves_server_stream
-  t_unasked_clean_exit_is_nonzero
-  t_runtime_lock_blocks_overlapping_boot
   # Collation: no detect, reindex and refresh at boot.
   t_collation_drift_reindexes_before_refresh
   t_collation_drift_failed_reindex_keeps_stamps_stale
