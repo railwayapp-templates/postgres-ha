@@ -413,6 +413,10 @@ async fn run(data_dir: String, mode: WatcherMode) -> Result<()> {
         mode,
     };
 
+    if let Err(e) = migrate_legacy_state_field_names(&format!("{data_dir}/{STATE_FILENAME}")) {
+        warn!(error = %e, "pgbackrest-watcher: state: renaming legacy field names failed; retrying at the next start");
+    }
+
     loop {
         watcher_iteration(&data_dir, &config, &client).await;
         let state_path = format!("{data_dir}/{STATE_FILENAME}");
@@ -1038,7 +1042,7 @@ async fn adopt_backup_history_from_catalog(data_dir: &str) {
     // marker stays set. Skip adoption for the whole window rather than lean
     // on that ordering.
     let wal_regression_pending =
-        read_state_field(&state_path, "wal_regression_pending_new_path").is_some();
+        read_state_field(&state_path, "archive_migration_pending_new_path").is_some();
     if has_local_full || wal_regression_pending {
         return;
     }
@@ -1320,10 +1324,9 @@ async fn stanza_create_step(
             return;
         }
         StanzaCreateGate::NoAnswer { last_run_age } => {
-            debug!(
-                last_run_age,
-                interval = config.stanza_create_interval,
-                "pgbackrest-watcher: stanza-create: waiting — pgbackrest info gave no answer; runs regardless once the interval has passed"
+            info!(
+                "pgbackrest-watcher: stanza-create: waiting — pgbackrest info gave no answer (last run {last_run_age}s ago; runs regardless once {}s have passed)",
+                config.stanza_create_interval
             );
             return;
         }
@@ -1355,10 +1358,13 @@ async fn stanza_create_step(
                 String::from_utf8_lossy(&o.stdout),
                 String::from_utf8_lossy(&o.stderr)
             );
+            let rc = o
+                .status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string());
             warn!(
-                status = ?o.status,
-                error = %stanza_create_error_excerpt(&output),
-                "pgbackrest-watcher: stanza-create failed"
+                "pgbackrest-watcher: stanza-create: exited rc={rc}; {}",
+                stanza_create_error_excerpt(&output)
             );
             if let Some(kind) = half_created_stanza_kind(&output) {
                 half_created_stanza_step(data_dir, config, client, stats, kind).await;
@@ -1514,20 +1520,19 @@ async fn half_created_stanza_step(
     match observe_half_stanza(&state_path, now_epoch(), config.half_stanza_confirm) {
         HalfStanzaDecision::RecordFirstSighting => {
             info!(
-                kind = kind.as_str(),
-                repo_path = %repo_path,
-                confirm_seconds = config.half_stanza_confirm,
-                "pgbackrest-watcher: half-created stanza: re-checking on a later poll before moving archiving to a fresh path"
+                "pgbackrest-watcher: half-created stanza: {} at {}; re-checking on a later poll (>= {}s) before moving archiving to a fresh path",
+                kind.as_str(),
+                if repo_path.is_empty() { "unset" } else { &repo_path },
+                config.half_stanza_confirm
             );
         }
         HalfStanzaDecision::Wait { .. } => {}
         HalfStanzaDecision::Migrate { age } => {
             info!(
-                kind = kind.as_str(),
-                repo_path = %repo_path,
-                persisted_seconds = age,
-                confirm_seconds = config.half_stanza_confirm,
-                "pgbackrest-watcher: half-created stanza persisted; stanza-create cannot repair it — moving archiving to a fresh path, old path left untouched"
+                "pgbackrest-watcher: half-created stanza: {} at {} persisted for {age}s (confirm window {}s); stanza-create cannot repair it — moving archiving to a fresh path, old path left untouched",
+                kind.as_str(),
+                if repo_path.is_empty() { "unset" } else { &repo_path },
+                config.half_stanza_confirm
             );
             if !migrate_to_new_archive_path(data_dir, client, stats, "half-created-stanza").await {
                 warn!("pgbackrest-watcher: half-created stanza: migration did not complete; will retry");
@@ -1608,7 +1613,7 @@ async fn catalog_verify_step(data_dir: &str, config: &WatcherConfig) {
     if Path::new(&format!("{data_dir}/{GAP_MARKER_FILENAME}")).exists() {
         return;
     }
-    if read_state_field(&state_path, "wal_regression_pending_new_path").is_some() {
+    if read_state_field(&state_path, "archive_migration_pending_new_path").is_some() {
         return;
     }
 
@@ -1767,7 +1772,7 @@ async fn converge_repo_path_with_patroni_dcs(data_dir: &str, client: &Coordinato
         return Ok(());
     }
     let state_path = format!("{data_dir}/{STATE_FILENAME}");
-    if read_state_field(&state_path, "wal_regression_pending_new_path").is_some() {
+    if read_state_field(&state_path, "archive_migration_pending_new_path").is_some() {
         return Ok(());
     }
 
@@ -1840,7 +1845,7 @@ async fn finalize_wal_regression_migration(
     client: &Coordinator,
     path: &str,
 ) -> bool {
-    info!("pgbackrest-watcher: wal-regression: kicking async daemon to pick up new repo1-path");
+    info!("pgbackrest-watcher: archive-migration: kicking async daemon to pick up new repo1-path");
     kick_async_daemon().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline && async_daemon_running().await {
@@ -1852,7 +1857,7 @@ async fn finalize_wal_regression_migration(
     // new archive path is active. Matches the shell implementation's
     // kill-then-drain logic.
     if async_daemon_running().await {
-        warn!("pgbackrest-watcher: wal-regression: async daemon did not exit on SIGTERM; sending SIGKILL");
+        warn!("pgbackrest-watcher: archive-migration: async daemon did not exit after TERM; forcing kill before cleaning spool");
         let _ = Command::new("pkill")
             .args(["-KILL", "-f", "archive-push:async"])
             .status()
@@ -1862,29 +1867,29 @@ async fn finalize_wal_regression_migration(
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         if async_daemon_running().await {
-            warn!("pgbackrest-watcher: wal-regression: async daemon still alive after SIGKILL; will retry finalization");
+            warn!("pgbackrest-watcher: archive-migration: async daemon still alive after SIGKILL; will retry finalization");
             return false;
         }
     }
 
     if let Err(e) = clean_spool_status_files(data_dir) {
-        warn!(error = %e, "pgbackrest-watcher: wal-regression: failed to clean async status files; will retry finalization");
+        warn!(error = %e, "pgbackrest-watcher: archive-migration: failed to clean async status files; will retry finalization");
         return false;
     }
     if let Err(e) = patch_patroni_dcs_repo_path(client, path).await {
-        warn!(error = %e, "pgbackrest-watcher: wal-regression: failed to publish repo path to etcd; will retry finalization");
+        warn!(error = %e, "pgbackrest-watcher: archive-migration: failed to publish repo path to etcd; will retry finalization");
         return false;
     }
 
     let gap_marker = format!("{data_dir}/{GAP_MARKER_FILENAME}");
     let _ = fs::remove_file(&gap_marker);
     let state_path = format!("{data_dir}/{STATE_FILENAME}");
-    if !write_state_field_required(&state_path, "wal_regression_pending_new_path", "") {
-        warn!("pgbackrest-watcher: wal-regression: failed to clear pending migration marker; will retry finalization");
+    if !write_state_field_required(&state_path, "archive_migration_pending_new_path", "") {
+        warn!("pgbackrest-watcher: archive-migration: failed to clear pending migration marker; will retry finalization");
         return false;
     }
 
-    info!(path = %path, "pgbackrest-watcher: wal-regression: migration finalized; async status cache cleared");
+    info!("pgbackrest-watcher: archive-migration: migration finalized at {path}; async status cache cleared");
     true
 }
 
@@ -1893,13 +1898,13 @@ async fn finalize_pending_wal_regression_migration_if_needed(
     client: &Coordinator,
 ) -> bool {
     let state_path = format!("{data_dir}/{STATE_FILENAME}");
-    let Some(pending) = read_state_field(&state_path, "wal_regression_pending_new_path") else {
+    let Some(pending) = read_state_field(&state_path, "archive_migration_pending_new_path") else {
         return false;
     };
     if env::var("PGBACKREST_REPO1_PATH").ok().as_deref() != Some(pending.as_str()) {
         return false;
     }
-    info!(pending = %pending, "pgbackrest-watcher: wal-regression: finalizing pending archive-path migration");
+    info!("pgbackrest-watcher: archive-migration: finalizing pending archive-path migration at {pending}");
     finalize_wal_regression_migration(data_dir, client, &pending).await;
     true
 }
@@ -2033,21 +2038,22 @@ async fn migrate_to_new_archive_path(
         return false;
     }
 
-    let orig_path = match read_state_field(&state_path, "wal_regression_orig_path") {
+    let orig_path = match read_state_field(&state_path, "archive_migration_orig_path") {
         Some(path) => path,
         None => {
-            if !write_state_field_required(&state_path, "wal_regression_orig_path", &old_path) {
+            if !write_state_field_required(&state_path, "archive_migration_orig_path", &old_path) {
                 return false;
             }
             old_path.clone()
         }
     };
 
-    let new_path = match read_state_field(&state_path, "wal_regression_pending_new_path") {
+    let new_path = match read_state_field(&state_path, "archive_migration_pending_new_path") {
         Some(path) => path,
         None => {
             let path = format!("{orig_path}-{}", now_epoch());
-            if !write_state_field_required(&state_path, "wal_regression_pending_new_path", &path) {
+            if !write_state_field_required(&state_path, "archive_migration_pending_new_path", &path)
+            {
                 return false;
             }
             path
@@ -2803,7 +2809,7 @@ fn decide_action(data_dir: &str, config: &WatcherConfig, stats: &ArchiverStats) 
     // unrestorable backup. Block all backups until finalization clears the
     // field. finalize_pending_wal_regression_migration_if_needed runs at
     // the top of every watcher_iteration and retries until it succeeds.
-    if read_state_field(&state_path, "wal_regression_pending_new_path").is_some() {
+    if read_state_field(&state_path, "archive_migration_pending_new_path").is_some() {
         return Action::None {
             reason: "wal_regression migration pending finalization".to_string(),
         };
@@ -3299,7 +3305,64 @@ fn write_state_field(state_path: &str, field: &str, value: &str) -> Result<()> {
     new_lines.push(format!("{field}={value}"));
     let mut out = new_lines.join("\n");
     out.push('\n');
-    fs::write(state_path, out)?;
+    // A temporary file and a rename, as the standalone image's watcher does:
+    // a reader (or a volume snapshot) sees the old file or the new one, and
+    // the write succeeds whoever owns the current file, because it only
+    // needs the directory (PGDATA, the watcher's own). Rewriting in place
+    // failed with EACCES on a state file left owned by root, every write was
+    // dropped, and a cleared last_full_at never stayed cleared: no new full.
+    let tmp = format!("{state_path}.tmp");
+    fs::write(&tmp, out)?;
+    fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o640))?;
+    fs::rename(&tmp, state_path)?;
+    Ok(())
+}
+
+/// State-file fields renamed when the archive-path migration stopped being
+/// specific to WAL regression (the standalone image renamed them first; its
+/// volumes carry the new names, and this image's older builds wrote the old
+/// ones).
+const LEGACY_STATE_FIELDS: [(&str, &str); 2] = [
+    ("wal_regression_orig_path", "archive_migration_orig_path"),
+    (
+        "wal_regression_pending_new_path",
+        "archive_migration_pending_new_path",
+    ),
+];
+
+/// One-shot rename of the legacy field names, at watcher start, so every
+/// reader can assume the new names and nothing reads with a fallback (a
+/// fallback would never let the "cleared" state stick: writing the new key
+/// empty while a legacy key still held a path would keep resolving to the
+/// stale path). A populated new key wins: only the legacy writer set the
+/// legacy key, so the rename already ran and the legacy line is a leftover.
+fn migrate_legacy_state_field_names(state_path: &str) -> Result<()> {
+    if !Path::new(state_path).exists() {
+        return Ok(());
+    }
+    for (legacy, new) in LEGACY_STATE_FIELDS {
+        let prefix = format!("{legacy}=");
+        let contents = fs::read_to_string(state_path)?;
+        if !contents.lines().any(|l| l.starts_with(&prefix)) {
+            continue;
+        }
+        let value = read_state_field(state_path, legacy);
+        if read_state_field(state_path, new).is_none() {
+            if let Some(v) = value.as_deref() {
+                write_state_field(state_path, new, v)?;
+            }
+        }
+        let contents = fs::read_to_string(state_path)?;
+        let mut kept: Vec<&str> = contents
+            .lines()
+            .filter(|l| !l.starts_with(&prefix))
+            .collect();
+        kept.push("");
+        let tmp = format!("{state_path}.tmp");
+        fs::write(&tmp, kept.join("\n"))?;
+        fs::rename(&tmp, state_path)?;
+        info!("pgbackrest-watcher: state: renamed {legacy} → {new}");
+    }
     Ok(())
 }
 
@@ -3325,6 +3388,30 @@ mod tests {
         Coordinator, LeaderProbe, WatcherMode, REPO_PATH_MARKER, STATE_FILENAME,
     };
     use std::fs;
+
+    #[test]
+    fn legacy_state_field_names_are_renamed_once_and_a_populated_new_key_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILENAME);
+        let path = path.to_str().unwrap();
+        fs::write(
+            path,
+            "last_full_at=1\nwal_regression_orig_path=/old\nwal_regression_pending_new_path=/legacy\narchive_migration_pending_new_path=/already\n",
+        )
+        .unwrap();
+        super::migrate_legacy_state_field_names(path).unwrap();
+        let out = fs::read_to_string(path).unwrap();
+        assert!(!out.contains("wal_regression_"), "{out}");
+        assert!(out.contains("archive_migration_orig_path=/old\n"), "{out}");
+        assert!(
+            out.contains("archive_migration_pending_new_path=/already\n"),
+            "{out}"
+        );
+        assert!(out.contains("last_full_at=1\n"), "{out}");
+        // A second start finds nothing to do.
+        super::migrate_legacy_state_field_names(path).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), out);
+    }
 
     #[test]
     fn patroni_mode_asks_patroni_standalone_asks_the_local_server() {
@@ -4923,7 +5010,12 @@ P00   INFO: stanza-create command end: aborted with exception [055]\n";
     fn observe_half_stanza_leaves_other_state_fields_alone() {
         let (_dir, path) = temp_state_path();
         write_state_field(&path, "last_full_failure_at", "9000").unwrap();
-        write_state_field(&path, "wal_regression_orig_path", "/pgbackrest/cluster-1").unwrap();
+        write_state_field(
+            &path,
+            "archive_migration_orig_path",
+            "/pgbackrest/cluster-1",
+        )
+        .unwrap();
         observe_half_stanza(&path, 10_000, 60);
         clear_half_stanza_sighting(&path);
         assert_eq!(
@@ -4931,7 +5023,7 @@ P00   INFO: stanza-create command end: aborted with exception [055]\n";
             Some("9000")
         );
         assert_eq!(
-            read_state_field(&path, "wal_regression_orig_path").as_deref(),
+            read_state_field(&path, "archive_migration_orig_path").as_deref(),
             Some("/pgbackrest/cluster-1")
         );
     }
