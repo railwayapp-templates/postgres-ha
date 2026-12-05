@@ -1172,7 +1172,7 @@ t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
   local t=t_backup_start_fast_when_checkpoint_outlasts_db_timeout
   local scope=t-start-fast-${PG_VERSION}
   local line="backup start: a spread checkpoint could wait up to 2160s"
-  local n1 n2 n3 leader etcd_hosts
+  local n1 n2 n3 leader etcd_hosts applied fulls_before second
   for mode in heuristic explicit; do
     reset_bucket
     etcd_hosts=$(setup_etcd_cluster "$scope")
@@ -1189,9 +1189,6 @@ t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
       teardown_scope "$scope"
       return
     }
-    # 20min x 0.9 x 2 = 2160s > 1800s db-timeout. Reloadable, so no restart.
-    psql_leader "$leader" -c "ALTER SYSTEM SET checkpoint_timeout = '20min';" \
-      -c "SELECT pg_reload_conf();" >/dev/null
     wait_for_stanza_create "$leader" 90 || {
       ko "$t" "no stanza-create ($mode)"
       teardown_scope "$scope"
@@ -1200,6 +1197,44 @@ t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
     psql_leader "$leader" -c "SELECT pg_switch_wal();" >/dev/null
     if ! wait_for_watcher_backup "$leader" full 120; then
       ko "$t" "watcher did not take initial full within 120s ($mode)"
+      fail_dump "$t" "$leader"
+      teardown_scope "$scope"
+      return
+    fi
+    # The watcher takes the initial full as soon as there is a leader, which
+    # can be before a setting made here is live. So set checkpoint_timeout,
+    # see it applied, and only then have the watcher take the full this test
+    # reads. 20min x 0.9 x 2 = 2160s > 1800s db-timeout. Reloadable, so no
+    # restart.
+    psql_leader "$leader" -c "ALTER SYSTEM SET checkpoint_timeout = '20min';" \
+      -c "SELECT pg_reload_conf();" >/dev/null
+    applied=""
+    for _ in $(seq 1 30); do
+      applied=$(psql_leader "$leader" -At -c "SHOW checkpoint_timeout" 2>/dev/null)
+      [ "$applied" = "20min" ] && break
+      sleep 1
+    done
+    if [ "$applied" != "20min" ]; then
+      ko "$t" "checkpoint_timeout is '$applied', not 20min, after the reload ($mode)"
+      fail_dump "$t" "$leader"
+      teardown_scope "$scope"
+      return
+    fi
+    fulls_before=$(count_watcher_backup_logs "$leader" full)
+    # Backdate last_full_at so the next poll fires another full.
+    docker exec -u postgres "$leader" bash -c '
+      f=/var/lib/postgresql/data/pgdata/.pgbackrest_backup_state
+      grep -v "^last_full_at=" "$f" > "$f.tmp" 2>/dev/null || true
+      echo "last_full_at=0" >> "$f.tmp"
+      mv "$f.tmp" "$f"
+    '
+    second=0
+    for _ in $(seq 1 60); do
+      if [ "$(count_watcher_backup_logs "$leader" full)" -gt "$fulls_before" ]; then second=1; break; fi
+      sleep 3
+    done
+    if [ "$second" != "1" ]; then
+      ko "$t" "no full after checkpoint_timeout=20min was applied ($mode)"
       fail_dump "$t" "$leader"
       teardown_scope "$scope"
       return
