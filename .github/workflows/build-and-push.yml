@@ -326,12 +326,9 @@ jobs:
 
       # Skip the build entirely — same digest, no fleet redeploys — unless
       # something REAL moved: the repo code that reaches the image, the
-      # upstream base image, Debian's pending-security-fix set for that
+      # upstream base image, or Debian's pending-security-fix set for that
       # base (frozen patch tags never re-mint upstream, so apt fixes are the
-      # only way OS updates reach them), or the postgres-ssl entrypoint
-      # stack the image runs in standalone mode (the files the Dockerfile
-      # copies from that image, not its digest: an apt refresh over there
-      # changes nothing here). The key is planted on the published
+      # only way OS updates reach them). The key is planted on the published
       # image as a label; digest-tracking consumers (autoUpdates tagMode
       # "sha") therefore only ever see a new digest when there is something
       # worth redeploying for. Fails OPEN to building — a gate error must
@@ -348,22 +345,15 @@ jobs:
           BASE_DIGEST=$(docker buildx imagetools inspect "postgres:${{ matrix.minor }}" --format '{{json .Manifest.Digest}}' | tr -d '"') || GATE_OK=false
           docker pull -q "postgres:${{ matrix.minor }}" >/dev/null || GATE_OK=false
           PKG_KEY=$(docker run --rm "postgres:${{ matrix.minor }}" bash -c "apt-get update -qq >/dev/null 2>&1; apt list --upgradable 2>/dev/null | sort" | sha256sum | cut -c1-16) || GATE_OK=false
-          SSL_KEY=$(docker run --rm --entrypoint sha256sum "ghcr.io/railwayapp-templates/postgres-ssl:${{ matrix.major }}" \
-            /usr/local/bin/wrapper.sh \
-            /usr/local/bin/pgbackrest-backup-watcher.sh \
-            /usr/local/bin/pgbackrest-archive-push-wrapper.sh \
-            /docker-entrypoint-initdb.d/init-ssl.sh \
-            /docker-entrypoint-initdb.d/99-pgbackrest-init.sh \
-            | sha256sum | cut -c1-16) || GATE_OK=false
 
-          if [ "$GATE_OK" != "true" ] || [ -z "$CODE_KEY" ] || [ -z "$BASE_DIGEST" ] || [ -z "$PKG_KEY" ] || [ -z "$SSL_KEY" ]; then
+          if [ "$GATE_OK" != "true" ] || [ -z "$CODE_KEY" ] || [ -z "$BASE_DIGEST" ] || [ -z "$PKG_KEY" ]; then
             echo "::warning::content gate failed for ${TAG}; building unconditionally"
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "key=gate-error-${{ github.sha }}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          KEY=$(printf '%s\n' "$CODE_KEY" "$BASE_DIGEST" "$PKG_KEY" "$SSL_KEY" | sha256sum | cut -c1-32)
+          KEY=$(printf '%s\n' "$CODE_KEY" "$BASE_DIGEST" "$PKG_KEY" | sha256sum | cut -c1-32)
           echo "key=$KEY" >> "$GITHUB_OUTPUT"
 
           PUBLISHED_KEY=$(docker buildx imagetools inspect "$IMG:$TAG" --format '{{json .Image}}' 2>/dev/null \

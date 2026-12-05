@@ -25,33 +25,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
-const INIT_SSL_SCRIPT: &str = "/usr/local/lib/postgres-ha/init-ssl.sh";
-
-/// postgres-ssl's entrypoint, exactly as that image declares it. The image
-/// build copies its stack in unchanged (see the Dockerfile).
-const POSTGRES_SSL_ENTRYPOINT: [&str; 4] =
-    ["/usr/bin/tini", "-g", "--", "/usr/local/bin/wrapper.sh"];
-
-/// Whether this boot is postgres-ssl's to run: standalone mode on a volume
-/// that carries nothing of Patroni's.
-///
-/// A standalone service on this image must be the standalone image, not a
-/// second implementation of it: archive, backups and restore, the
-/// major-upgrade guards and the work after one, collation repair, the locks.
-/// So the boot is handed to postgres-ssl's own entrypoint, whole.
-///
-/// A volume Patroni has managed is different ground: a reverted cluster
-/// leaves a standby.signal to remove, logical slots that need
-/// `wal_level=logical` to start at all, members' replication slots to reap
-/// and an archive laid out by this image's stack. That boot stays with the
-/// standalone branch of `main`, which knows all of it. The record of an
-/// interrupted first bootstrap counts as Patroni's too: that branch is what
-/// retires it.
-fn boot_belongs_to_postgres_ssl(patroni_enabled: bool, volume_root: &str, pgdata: &str) -> bool {
-    !patroni_enabled
-        && !orphan_slots::pgdata_was_patroni_managed(pgdata)
-        && !Path::new(&initdb_started_marker(volume_root)).exists()
-}
+const INIT_SSL_SCRIPT: &str = "/docker-entrypoint-initdb.d/init-ssl.sh";
 
 /// Run init-ssl.sh. It is idempotent: it keeps certificates that are right
 /// for this boot and re-issues what is not, signing with the CA already on
@@ -137,20 +111,6 @@ async fn main() -> Result<()> {
     }
 
     let _guard = init_logging("postgres-wrapper");
-
-    // Before anything else touches the volume or takes a lock: postgres-ssl's
-    // wrapper checks the mount, takes the same locks and applies the same
-    // major-upgrade guards itself, with its own messages.
-    if boot_belongs_to_postgres_ssl(is_patroni_enabled(), &volume_root(), &pgdata()) {
-        info!(
-            "Standalone mode on a volume Patroni never managed: running postgres-ssl's entrypoint"
-        );
-        let err = Command::new(POSTGRES_SSL_ENTRYPOINT[0])
-            .args(&POSTGRES_SSL_ENTRYPOINT[1..])
-            .args(env::args().skip(1))
-            .exec();
-        return Err(anyhow!("Failed to exec postgres-ssl's entrypoint: {}", err));
-    }
 
     let telemetry = Telemetry::from_env("postgres-ha");
     let pgdata = pgdata();
@@ -700,30 +660,6 @@ mod tests {
         assert!(!postgresql_conf_has_ssl_directive(
             "ssl_cert_file = '/etc/ssl/server.crt'"
         ));
-    }
-
-    #[test]
-    fn standalone_on_a_volume_patroni_never_managed_is_postgres_ssls_boot() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_str().unwrap();
-        let pgdata = dir.path().join("pgdata");
-        std::fs::create_dir_all(&pgdata).unwrap();
-        let pgdata = pgdata.to_str().unwrap();
-
-        // Empty volume, or a database postgres-ssl created.
-        assert!(boot_belongs_to_postgres_ssl(false, root, pgdata));
-        // Patroni mode is never handed over.
-        assert!(!boot_belongs_to_postgres_ssl(true, root, pgdata));
-
-        // A reverted cluster keeps this image's standalone branch.
-        let dynamic = Path::new(pgdata).join(orphan_slots::PATRONI_DYNAMIC_CONFIG_FILE);
-        std::fs::write(&dynamic, "{}").unwrap();
-        assert!(!boot_belongs_to_postgres_ssl(false, root, pgdata));
-        std::fs::remove_file(&dynamic).unwrap();
-
-        // So does the record of an interrupted first bootstrap.
-        std::fs::write(initdb_started_marker(root), "").unwrap();
-        assert!(!boot_belongs_to_postgres_ssl(false, root, pgdata));
     }
 
     #[test]
