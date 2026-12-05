@@ -6328,15 +6328,6 @@ PENDING_TESTS=(
   t_pitr_missing_wal_segment_fatals
   t_chain_restore_r1_to_r2
   t_watcher_restores_missing_info_copy
-  # Backup watcher: the state file's archive_migration_* field names (and
-  # the rename of the legacy wal_regression_* ones), stanza-create gating and
-  # its error excerpt, the catalog-verify self-heal.
-  t_s3_unreachable_pg_stays_up
-  t_watcher_wal_regression_async_spool_probe
-  t_legacy_wal_regression_state_fields_migrate
-  t_catalog_verify_deadlock_selfheals
-  t_watcher_heals_half_created_stanza
-  t_watcher_heals_stanza_missing_archive_info
 )
 
 # Every pending name must be a real test, so a rename cannot hide one.
