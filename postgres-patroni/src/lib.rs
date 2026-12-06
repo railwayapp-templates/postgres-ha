@@ -14,6 +14,7 @@ mod paths;
 pub mod patroni;
 pub mod pgbackrest;
 mod ssl;
+pub mod standalone_collation;
 pub mod standalone_pitr;
 pub mod standalone_restore;
 pub mod volume_lock;
@@ -149,7 +150,11 @@ pub fn ensure_image_preload_libraries(pgdata: &str) -> Result<()> {
             if current.iter().any(|l| l == lib) {
                 continue;
             }
-            info!(library = lib, file = %file.display(), "Adding image preload library to shared_preload_libraries");
+            let name = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("postgresql.conf");
+            info!("wrapper: adding {lib} to shared_preload_libraries in {name}");
             add_preload_library(file, lib)?;
         }
     }
