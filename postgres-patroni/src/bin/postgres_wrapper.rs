@@ -316,6 +316,29 @@ async fn main() -> Result<()> {
                 }
             };
 
+        // A postmaster.pid found now is from a container that was killed
+        // before the server could remove it: nothing has been started in
+        // this container, and the lock just taken means no other container
+        // of this image runs on the volume. The server's own check for a
+        // stale file is not enough here: it asks whether the recorded PID
+        // is alive under its user, and in a new container that number
+        // often belongs to a backup process, so the server takes the file
+        // for a live postmaster and refuses to start. Only with the lock
+        // held: without it another container cannot be ruled out.
+        if matches!(
+            _runtime_volume_lock,
+            volume_lock::VolumeLockOutcome::Held(_)
+        ) {
+            let pid_file = format!("{pgdata}/postmaster.pid");
+            match std::fs::remove_file(&pid_file) {
+                Ok(()) => info!(
+                    "wrapper: removing stale {pid_file} (no postgres running at container start)"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warn!(error = %e, "could not remove the stale {pid_file}"),
+            }
+        }
+
         // Standalone Postgres owns PGDATA from here on. A record of an HA
         // bootstrap's initdb describes a directory patroni-runner would
         // discard, so it ends here: whatever this mode puts in PGDATA is data.
