@@ -35,8 +35,8 @@ env:
   IMAGE_PREFIX: ghcr.io/${{ github.repository }}
   # Which major version gets the "latest" tag
   LATEST_POSTGRES_MAJOR: 18
-  # Component versions (update these to release new versions)
-  ETCD_VERSION: "3.6.17"
+  # Component versions (update these to release new versions). etcd is not
+  # here: its patch release is resolved per run (see build-etcd-amd64).
   HAPROXY_VERSION: "3.2"
   ALPINE_VERSION: "3.19"
   # No suffix - publish to regular tags
@@ -468,6 +468,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # The etcd patch release is resolved on every run, like the postgres
+      # minors: upstream publishes exact tags only (no floating 3.6), so a
+      # version written down here stood still until someone edited it. The
+      # minor line is the one etcd/Dockerfile's default names. Fails closed:
+      # a listing error ends the job and the published image stays as it is.
+      - name: Resolve etcd version
+        id: etcd
+        run: |
+          set -euo pipefail
+          VERSION=$(./.github/scripts/etcd-latest-version.sh)
+          echo "etcd ${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
@@ -482,8 +495,8 @@ jobs:
         id: meta
         run: |
           echo "sha=$(echo ${{ github.sha }} | cut -c1-7)" >> $GITHUB_OUTPUT
-          echo "major=$(echo ${{ env.ETCD_VERSION }} | cut -d. -f1)" >> $GITHUB_OUTPUT
-          echo "minor=$(echo ${{ env.ETCD_VERSION }} | cut -d. -f1-2)" >> $GITHUB_OUTPUT
+          echo "major=$(echo ${{ steps.etcd.outputs.version }} | cut -d. -f1)" >> $GITHUB_OUTPUT
+          echo "minor=$(echo ${{ steps.etcd.outputs.version }} | cut -d. -f1-2)" >> $GITHUB_OUTPUT
 
       # Same content gate as postgres-patroni (see that job for rationale).
       # No package dimension: the etcd base image is distroless-style (no
@@ -496,11 +509,11 @@ jobs:
         run: |
           set -o pipefail
           IMG="${{ env.IMAGE_PREFIX }}/etcd"
-          TAG="${{ env.ETCD_VERSION }}${{ env.BETA_SUFFIX }}"
+          TAG="${{ steps.etcd.outputs.version }}${{ env.BETA_SUFFIX }}"
 
           GATE_OK=true
           CODE_KEY=$(git rev-parse HEAD:etcd HEAD:common HEAD:Cargo.toml HEAD:Cargo.lock | sha256sum | cut -c1-16) || GATE_OK=false
-          BASE_DIGEST=$(docker buildx imagetools inspect "quay.io/coreos/etcd:v${{ env.ETCD_VERSION }}" --format '{{json .Manifest.Digest}}' | tr -d '"') || GATE_OK=false
+          BASE_DIGEST=$(docker buildx imagetools inspect "quay.io/coreos/etcd:v${{ steps.etcd.outputs.version }}" --format '{{json .Manifest.Digest}}' | tr -d '"') || GATE_OK=false
 
           if [ "$GATE_OK" != "true" ] || [ -z "$CODE_KEY" ] || [ -z "$BASE_DIGEST" ]; then
             echo "::warning::content gate failed for etcd; building unconditionally"
@@ -532,7 +545,7 @@ jobs:
         with:
           context: .
           file: ./etcd/Dockerfile
-          build-args: ETCD_VERSION=${{ env.ETCD_VERSION }}
+          build-args: ETCD_VERSION=${{ steps.etcd.outputs.version }}
           labels: |
             railway.content-key=${{ steps.gate.outputs.key }}
           build-contexts: |
@@ -541,10 +554,10 @@ jobs:
           push: true
           tags: |
             ${{ env.IMAGE_PREFIX }}/etcd:latest${{ env.BETA_SUFFIX }}
-            ${{ env.IMAGE_PREFIX }}/etcd:${{ env.ETCD_VERSION }}${{ env.BETA_SUFFIX }}
+            ${{ env.IMAGE_PREFIX }}/etcd:${{ steps.etcd.outputs.version }}${{ env.BETA_SUFFIX }}
             ${{ env.IMAGE_PREFIX }}/etcd:${{ steps.meta.outputs.minor }}${{ env.BETA_SUFFIX }}
             ${{ env.IMAGE_PREFIX }}/etcd:${{ steps.meta.outputs.major }}${{ env.BETA_SUFFIX }}
-            ${{ env.IMAGE_PREFIX }}/etcd:${{ env.ETCD_VERSION }}-${{ steps.meta.outputs.sha }}${{ env.BETA_SUFFIX }}
+            ${{ env.IMAGE_PREFIX }}/etcd:${{ steps.etcd.outputs.version }}-${{ steps.meta.outputs.sha }}${{ env.BETA_SUFFIX }}
           cache-from: type=registry,ref=${{ env.IMAGE_PREFIX }}/etcd:latest
           cache-to: type=inline
 
@@ -552,9 +565,9 @@ jobs:
         if: steps.gate.outputs.changed == 'false'
         run: |
           IMG="${{ env.IMAGE_PREFIX }}/etcd"
-          SRC="$IMG:${{ env.ETCD_VERSION }}${{ env.BETA_SUFFIX }}"
+          SRC="$IMG:${{ steps.etcd.outputs.version }}${{ env.BETA_SUFFIX }}"
           docker buildx imagetools create \
-            -t "$IMG:${{ env.ETCD_VERSION }}-${{ steps.meta.outputs.sha }}${{ env.BETA_SUFFIX }}" \
+            -t "$IMG:${{ steps.etcd.outputs.version }}-${{ steps.meta.outputs.sha }}${{ env.BETA_SUFFIX }}" \
             -t "$IMG:${{ steps.meta.outputs.minor }}${{ env.BETA_SUFFIX }}" \
             -t "$IMG:${{ steps.meta.outputs.major }}${{ env.BETA_SUFFIX }}" \
             -t "$IMG:latest${{ env.BETA_SUFFIX }}" \

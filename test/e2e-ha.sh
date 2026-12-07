@@ -201,8 +201,13 @@ ensure_etcd_image() {
     log "image $ETCD_IMAGE reused (E2E_SKIP_BUILD=1)"
     return
   fi
-  log "building $ETCD_IMAGE from $REPO_ROOT/etcd/Dockerfile"
-  docker build -q -f "$REPO_ROOT/etcd/Dockerfile" -t "$ETCD_IMAGE" "$REPO_ROOT" >/dev/null
+  # The patch release CI builds; when upstream cannot be listed, the
+  # Dockerfile's default (what --pick answers with nothing to choose from).
+  local v
+  v=$("$REPO_ROOT/.github/scripts/etcd-latest-version.sh" 2>/dev/null) \
+    || v=$("$REPO_ROOT/.github/scripts/etcd-latest-version.sh" --pick </dev/null)
+  log "building $ETCD_IMAGE from $REPO_ROOT/etcd/Dockerfile (etcd $v)"
+  docker build -q --build-arg "ETCD_VERSION=$v" -f "$REPO_ROOT/etcd/Dockerfile" -t "$ETCD_IMAGE" "$REPO_ROOT" >/dev/null
 }
 
 # Build the haproxy image on demand (only the edge tests need it, so it is

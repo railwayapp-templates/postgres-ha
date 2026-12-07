@@ -29,3 +29,6 @@ jobs:
 
       - name: pgbackrest wrapper unit tests
         run: ./test/unit-pgbackrest-wrappers.sh
+
+      - name: etcd version resolver unit tests
+        run: ./test/unit-etcd-version.sh
