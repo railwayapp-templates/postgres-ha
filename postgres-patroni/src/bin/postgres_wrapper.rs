@@ -7,7 +7,7 @@
 use anyhow::{anyhow, Context, Result};
 use common::{init_logging, ConfigExt, RailwayEnv, Telemetry, TelemetryEvent};
 use nix::sys::signal::{SigHandler, Signal};
-use nix::sys::wait::{waitpid, WaitStatus};
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use postgres_patroni::pgbackrest::read_wal_level;
 use postgres_patroni::{
@@ -23,7 +23,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
@@ -266,6 +266,25 @@ async fn main() -> Result<()> {
 
         Err(anyhow!("Failed to exec patroni-runner: {}", err))
     } else {
+        // Signal handlers go in before the lock wait. This process is PID 1,
+        // and the kernel drops every signal PID 1 has no handler for: without
+        // them a stop request during the wait below (up to five minutes on an
+        // overlapping deploy), or during a restore, did nothing until the
+        // grace period ran out. Until the server's process exists the
+        // handler ends this process; after that it forwards to the server.
+        for sig in [
+            Signal::SIGTERM,
+            Signal::SIGINT,
+            Signal::SIGQUIT,
+            Signal::SIGHUP,
+        ] {
+            // SAFETY: handler is async-signal-safe (atomic load, kill, write,
+            // _exit).
+            unsafe {
+                let _ = nix::sys::signal::signal(sig, SigHandler::Handler(standalone_forward));
+            }
+        }
+
         // At most one node container runs against this volume at a time.
         // Patroni mode takes this exclusive runtime lock first thing in
         // patroni-runner (the exec above hands off to it); standalone mode
@@ -542,17 +561,6 @@ async fn main() -> Result<()> {
             .spawn()
             .context("Failed to spawn docker-entrypoint.sh")?;
         STANDALONE_CHILD.store(child.id() as i32, Ordering::Relaxed);
-        for sig in [
-            Signal::SIGTERM,
-            Signal::SIGINT,
-            Signal::SIGQUIT,
-            Signal::SIGHUP,
-        ] {
-            // SAFETY: handler is async-signal-safe (atomic load + kill).
-            unsafe {
-                let _ = nix::sys::signal::signal(sig, SigHandler::Handler(standalone_forward));
-            }
-        }
 
         // A reverted HA cluster leaves the members' physical replication
         // slots behind on this (former leader's) data directory, and nothing
@@ -592,8 +600,25 @@ async fn main() -> Result<()> {
         };
 
         let child_pid = Pid::from_raw(child.id() as i32);
+        // When the sidecar is due back. While one is pending the loop polls
+        // instead of blocking: sleeping the delay out here left the server's
+        // exit unseen for up to 30 s, so a stop that followed a sidecar
+        // death ran that long and started a new sidecar on the way out.
+        let mut sidecar_restart_at: Option<Instant> = None;
         loop {
-            match waitpid(Pid::from_raw(-1), None) {
+            let flags = sidecar_restart_at.map(|_| WaitPidFlag::WNOHANG);
+            match waitpid(Pid::from_raw(-1), flags) {
+                Ok(WaitStatus::StillAlive) => {
+                    if STANDALONE_STOP_REQUESTED.load(Ordering::Relaxed) {
+                        // The server is on its way out; block for its exit.
+                        sidecar_restart_at = None;
+                    } else if sidecar_restart_at.is_some_and(|at| Instant::now() >= at) {
+                        sidecar_restart_at = None;
+                        sidecar = spawn_pitr_sidecar(&telemetry);
+                    } else {
+                        std::thread::sleep(PITR_SIDECAR_RESTART_POLL);
+                    }
+                }
                 Ok(WaitStatus::Exited(pid, code)) if pid == child_pid => {
                     stop_pitr_sidecar(sidecar);
                     std::process::exit(standalone_exit_code(
@@ -612,8 +637,8 @@ async fn main() -> Result<()> {
                         ?status,
                         "standalone PITR sidecar exited; restarting it in 30s"
                     );
-                    std::thread::sleep(PITR_SIDECAR_RESTART_DELAY);
-                    sidecar = spawn_pitr_sidecar(&telemetry);
+                    sidecar = None;
+                    sidecar_restart_at = Some(Instant::now() + PITR_SIDECAR_RESTART_DELAY);
                 }
                 // An orphan reaped — the point of standing here.
                 Ok(_) => {}
@@ -631,6 +656,7 @@ async fn main() -> Result<()> {
 }
 
 const PITR_SIDECAR_RESTART_DELAY: Duration = Duration::from_secs(30);
+const PITR_SIDECAR_RESTART_POLL: Duration = Duration::from_millis(200);
 
 /// Start the standalone PITR sidecar: this binary again, as `postgres`, with
 /// [`standalone_pitr::SIDECAR_ARG`]. A std (not tokio) child on purpose — the
@@ -721,6 +747,24 @@ extern "C" fn standalone_forward(sig: nix::libc::c_int) {
     if pid > 0 {
         // Async-signal-safe: raw kill only.
         unsafe { nix::libc::kill(pid, sig) };
+    } else if let Some(code) = exit_code_before_server(sig) {
+        const MSG: &[u8] = b"postgres-wrapper: stop requested before the server started; exiting\n";
+        // Async-signal-safe: write and _exit only.
+        unsafe {
+            nix::libc::write(2, MSG.as_ptr().cast(), MSG.len());
+            nix::libc::_exit(code);
+        }
+    }
+}
+
+/// What a signal does while there is no server process to forward it to
+/// (the volume-lock wait, a restore, the certificate step): a stop signal
+/// ends this process with the shell's code for it, as the standalone
+/// image's wrapper does; a reload request has nothing to reload.
+fn exit_code_before_server(sig: nix::libc::c_int) -> Option<i32> {
+    match sig {
+        nix::libc::SIGTERM | nix::libc::SIGINT | nix::libc::SIGQUIT => Some(128 + sig),
+        _ => None,
     }
 }
 
@@ -779,6 +823,14 @@ fn postgresql_conf_has_ssl_directive(contents: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_signal_before_the_server_exists_ends_the_process_with_its_code() {
+        assert_eq!(exit_code_before_server(nix::libc::SIGTERM), Some(143));
+        assert_eq!(exit_code_before_server(nix::libc::SIGINT), Some(130));
+        assert_eq!(exit_code_before_server(nix::libc::SIGQUIT), Some(131));
+        assert_eq!(exit_code_before_server(nix::libc::SIGHUP), None);
+    }
 
     #[test]
     fn ssl_directive_detected_when_present() {

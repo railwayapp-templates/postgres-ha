@@ -1089,6 +1089,118 @@ t_runtime_lock_blocks_overlapping_boot() {
   docker volume rm "$vol" >/dev/null
 }
 
+t_stop_during_volume_lock_wait_exits_at_once() {
+  # A container parked on the runtime lock (an overlapping deploy) has no
+  # server yet. The supervisor is PID 1, and the kernel drops any signal
+  # PID 1 has no handler for: a stop request during the wait did nothing
+  # until the grace period ran out and SIGKILL ended it. It must end the
+  # container at once, with the stop signal's own code.
+  local t=t_stop_during_volume_lock_wait_exits_at_once
+  local name=t-lockstop-${PG_VERSION}
+  local vol=${name}-vol
+  if ! rebuild_image; then
+    ko "$t" "could not rebuild $IMAGE"
+    return
+  fi
+  new_volume "$vol"
+  docker rm -f "$name" "${name}-b" >/dev/null 2>&1 || true
+  docker run -d --name "$name" --label postgres-ha-standalone-e2e=1 --network "$NET" \
+    -e POSTGRES_PASSWORD=test \
+    -e PGDATA=/var/lib/postgresql/data/pgdata \
+    -v "$vol:/var/lib/postgresql/data" \
+    "$IMAGE" >/dev/null
+  wait_for_log_line "$name" "init process complete" 120 \
+    || { ko "$t" "initdb did not complete"; fail_dump "$t" "$name"; return; }
+  wait_for_pg "$name" || { ko "$t" "first container did not start"; fail_dump "$t" "$name"; return; }
+  docker run -d --name "${name}-b" --label postgres-ha-standalone-e2e=1 --network "$NET" \
+    -e POSTGRES_PASSWORD=test \
+    -e PGDATA=/var/lib/postgresql/data/pgdata \
+    -v "$vol:/var/lib/postgresql/data" \
+    "$IMAGE" >/dev/null
+  wait_for_log_line "${name}-b" "another postgres container still holds this volume" 30 \
+    || { ko "$t" "second container did not park on the runtime lock"; fail_dump "$t" "${name}-b"; return; }
+
+  # STOPSIGNAL is SIGINT; 20 s grace. A dropped signal reads as ~20 s and
+  # exit 137.
+  local started dur exit_code
+  started=$(date +%s)
+  docker stop -t 20 "${name}-b" >/dev/null
+  dur=$(($(date +%s) - started))
+  exit_code=$(docker inspect -f '{{.State.ExitCode}}' "${name}-b")
+  note "docker stop -t 20 during the lock wait: ${dur}s, exit ${exit_code}"
+  if [ "$dur" -ge 10 ]; then
+    ko "$t" "docker stop took ${dur}s during the lock wait: the stop signal was not acted on"
+    fail_dump "$t" "${name}-b"; return
+  fi
+  assert_eq "$exit_code" "130" "exit code of a container stopped during the lock wait" || { ko "$t" ""; fail_dump "$t" "${name}-b"; return; }
+  # The first container never noticed.
+  docker exec "$name" psql -U postgres -Atc "SELECT 1" >/dev/null 2>&1 \
+    || { ko "$t" "first container stopped answering"; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" "${name}-b" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
+t_stop_after_backup_process_death_is_not_delayed() {
+  # The supervisor brings the backup process back 30 s after it dies.
+  # Waiting those 30 s must not hold up a stop: the server's exit went
+  # unseen for the rest of the delay, so the stop ran that long and a new
+  # backup process was started on the way out.
+  local t=t_stop_after_backup_process_death_is_not_delayed
+  local name=t-sidecarstop-${PG_VERSION}
+  local vol=${name}-vol
+  if ! rebuild_image; then
+    ko "$t" "could not rebuild $IMAGE"
+    return
+  fi
+  reset_bucket
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  run_archiving_pg "$name" "$vol" -e PGDATA=/var/lib/postgresql/data/pgdata
+  wait_for_log_line "$name" "init process complete" 120 \
+    || { ko "$t" "initdb did not complete"; fail_dump "$t" "$name"; return; }
+  wait_for_pg "$name" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  # Steady state first, as in t_stop_is_clean_and_restart_keeps_watcher: a
+  # stop while stanza-create is mid-run measures postgres, not the signal.
+  wait_for_log_line "$name" "stanza-create completed" 60 \
+    || { ko "$t" "stanza-create did not complete"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
+  wait_for_log_line "$name" "pushed WAL file" 60 \
+    || { ko "$t" "first WAL segment was never archived"; fail_dump "$t" "$name"; return; }
+  local starts_before
+  starts_before=$(docker logs "$name" 2>&1 | grep -c "standalone PITR sidecar started" || true)
+
+  docker exec "$name" pkill -TERM -f "$WATCHER_PROCESS" \
+    || { ko "$t" "no backup process to kill"; fail_dump "$t" "$name"; return; }
+  local gone=0 deadline=$(($(date +%s) + 15))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    docker exec "$name" pgrep -f "$WATCHER_PROCESS" >/dev/null || { gone=1; break; }
+    sleep 0.5
+  done
+  [ "$gone" = "1" ] || { ko "$t" "backup process did not die"; fail_dump "$t" "$name"; return; }
+  sleep 1
+
+  local started dur exit_code
+  started=$(date +%s)
+  docker stop -t 60 "$name" >/dev/null
+  dur=$(($(date +%s) - started))
+  exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$name")
+  note "docker stop -t 60 right after the backup process died: ${dur}s, exit ${exit_code}"
+  assert_eq "$exit_code" "0" "container exit code after docker stop" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  if [ "$dur" -ge 12 ]; then
+    ko "$t" "docker stop took ${dur}s: the restart delay of the backup process held the stop up"
+    fail_dump "$t" "$name"; return
+  fi
+  local starts_after
+  starts_after=$(docker logs "$name" 2>&1 | grep -c "standalone PITR sidecar started" || true)
+  assert_eq "$starts_after" "$starts_before" "backup process starts across the stop" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 t_unasked_clean_exit_is_nonzero() {
   # A postgres that shuts down CLEANLY without anyone asking (here: its
   # postmaster.pid is unlinked and its once-per-minute lock-file recheck
@@ -6361,6 +6473,8 @@ ALL_TESTS=(
   t_unasked_clean_exit_is_nonzero
   t_requested_stop_still_exits_zero
   t_stop_is_clean_and_restart_keeps_watcher
+  t_stop_during_volume_lock_wait_exits_at_once
+  t_stop_after_backup_process_death_is_not_delayed
   t_collation_refresh_no_permission_error
   t_collation_drift_reindexes_before_refresh
   t_collation_drift_failed_reindex_keeps_stamps_stale
