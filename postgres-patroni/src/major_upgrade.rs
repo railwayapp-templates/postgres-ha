@@ -120,6 +120,58 @@ pub fn read_marker(volume_root: &str) -> Option<UpgradeMarker> {
     }
 }
 
+/// The marker's boolean `field`, false when absent or unreadable.
+pub fn marker_flag(volume_root: &str, field: &str) -> bool {
+    std::fs::read_to_string(marker_path(volume_root))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get(field).and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Set one boolean field of the marker, keeping every other field.
+///
+/// The post-upgrade tasks each clear their own flag, and they run beside one
+/// another: read, change and replace happen under an exclusive lock on a
+/// sibling file, so one task's write cannot put back a flag another has just
+/// cleared. The file is replaced by rename, with the mode and owner it had.
+pub fn set_marker_flag(volume_root: &str, field: &str, value: bool) -> std::io::Result<()> {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::os::unix::fs::MetadataExt;
+
+    let path = marker_path(volume_root);
+    // Without the lock the worst outcome is a task that runs again on the
+    // next boot, so a lock file that cannot be opened does not stop the write.
+    let _lock = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(format!("{path}.updatelock"))
+        .ok()
+        .and_then(|file| Flock::lock(file, FlockArg::LockExclusive).ok());
+
+    let invalid = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+    let mut marker: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)
+        .map_err(|e| invalid(&e.to_string()))?;
+    marker
+        .as_object_mut()
+        .ok_or_else(|| invalid("the upgrade marker is not a JSON object"))?
+        .insert(field.to_string(), serde_json::Value::Bool(value));
+
+    let meta = std::fs::metadata(&path)?;
+    let tmp = format!("{path}.{}.tmp", std::process::id());
+    let write = || -> std::io::Result<()> {
+        std::fs::write(&tmp, format!("{marker}\n"))?;
+        std::fs::set_permissions(&tmp, meta.permissions())?;
+        // Root keeps the marker's owner; anyone else already owns the copy.
+        let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
+        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// True while an upgrade is in flight — anything other than a marker that is
 /// absent or explicitly `completed`. A `reseed` marker counts as in flight on
 /// purpose: it exists exactly for the window where the cluster's leader is
@@ -464,6 +516,43 @@ mod tests {
 
     fn write_marker(root: &Path, body: &str) {
         fs::write(root.join(MARKER_FILENAME), body).unwrap();
+    }
+
+    #[test]
+    fn setting_a_flag_keeps_the_rest_of_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        write_marker(
+            dir.path(),
+            r#"{"phase":"completed","from":"16","to":"17","oldDataDir":"/x.old-16","needsAnalyze":true,"needsReindex":true}"#,
+        );
+        assert!(marker_flag(root, "needsAnalyze"));
+
+        set_marker_flag(root, "needsAnalyze", false).unwrap();
+
+        assert!(!marker_flag(root, "needsAnalyze"));
+        assert!(marker_flag(root, "needsReindex"));
+        let marker = read_marker(root).unwrap();
+        assert!(marker.is_completed());
+        assert_eq!(marker.from.as_deref(), Some("16"));
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(marker_path(root)).unwrap()).unwrap();
+        assert_eq!(raw["oldDataDir"], "/x.old-16");
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_read_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert!(set_marker_flag(root, "needsAnalyze", false).is_err());
+
+        write_marker(dir.path(), "not json");
+        assert!(set_marker_flag(root, "needsAnalyze", false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(marker_path(root)).unwrap(),
+            "not json"
+        );
+        assert!(!marker_flag(root, "needsAnalyze"));
     }
 
     #[test]

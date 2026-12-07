@@ -16,6 +16,7 @@ pub mod pgbackrest;
 mod ssl;
 pub mod standalone_collation;
 pub mod standalone_pitr;
+pub mod standalone_post_upgrade;
 pub mod standalone_restore;
 pub mod volume_lock;
 pub mod wal_archive;

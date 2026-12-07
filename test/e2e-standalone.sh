@@ -4328,6 +4328,66 @@ t_upgrade_archive_reanchors_to_new_cluster_path() {
   docker volume rm "$vol" >/dev/null
 }
 
+# pg_upgrade does not carry planner statistics across majors before 18, and
+# it resets the counters autovacuum would use to notice: an upgraded database
+# plans blind until something runs ANALYZE. The upgrade job records that as
+# needsAnalyze in its completed marker, and the first boot of the new major
+# rebuilds the statistics in stages and clears the flag, with no operator
+# action. A flag nothing clears also holds the collation reindex back for
+# POST_UPGRADE_REINDEX_WAIT_SECONDS on every boot.
+t_post_upgrade_statistics_rebuilt() {
+  local t=t_post_upgrade_statistics_rebuilt
+  local name=t-upg-analyze-${PG_VERSION}
+  local vol=${name}-vol
+  if ! ensure_upgrade_images; then
+    ko "$t" "could not build the upgrade-pair images"
+    return
+  fi
+  seed_upgraded_volume "$t" "$name" "$vol" || return
+
+  local marker_flag_cmd="jq -r '.needsAnalyze' $UPGRADE_MARKER_IN_VOLUME"
+  local before
+  before=$(in_stopped_volume "$vol" "$marker_flag_cmd" 2>/dev/null)
+  assert_eq "$before" "true" "test setup: the upgrade job left needsAnalyze set" || { ko "$t" ""; return; }
+
+  run_archiving_pg_fast_watcher "$name" "$vol" -e "PGDATA=$PGDATA_IN_VOLUME"
+  if ! wait_for_pg "$name"; then
+    ko "$t" "upgraded database (${PG_VERSION}) did not start"
+    fail_dump "$t" "$name"
+    return
+  fi
+
+  local deadline=$(($(date +%s) + 120)) flag=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    flag=$(docker exec "$name" sh -c "$marker_flag_cmd" 2>/dev/null)
+    [ "$flag" = "false" ] && break
+    sleep 3
+  done
+  assert_eq "$flag" "false" "needsAnalyze after the first boot of the new major" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  if ! logs_have "$name" "post-upgrade: statistics rebuild complete"; then
+    ko "$t" "no 'statistics rebuild complete' line"; fail_dump "$t" "$name"; return
+  fi
+
+  local stats
+  stats=$(docker exec "$name" psql -U postgres -At -c "SELECT count(*) FROM pg_stats WHERE tablename = 'upgrade_canary'")
+  if [ "${stats:-0}" -lt 1 ]; then
+    ko "$t" "the upgraded table has no planner statistics (pg_stats rows: ${stats:-none})"
+    fail_dump "$t" "$name"
+    return
+  fi
+
+  # The rest of the marker is the upgrade job's record and must survive.
+  local phase old_dir
+  phase=$(docker exec "$name" jq -r '.phase' "$UPGRADE_MARKER_IN_VOLUME" 2>/dev/null)
+  old_dir=$(docker exec "$name" jq -r '.oldDataDir // empty' "$UPGRADE_MARKER_IN_VOLUME" 2>/dev/null)
+  assert_eq "$phase" "completed" "marker phase after the flag was cleared" || { ko "$t" ""; return; }
+  [ -n "$old_dir" ] || { ko "$t" "clearing needsAnalyze dropped the marker's oldDataDir"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 # The same upgrade, but with the previous cluster's pgbackrest state surviving
 # into the upgraded data directory: a stale repo-path marker, its anchor, a
 # backup state claiming a recent full, and a stale async spool status.
@@ -6336,6 +6396,7 @@ ALL_TESTS=(
   t_volume_wipe_same_bucket_preserves_both
   # major-upgrade archive re-anchor (these build their own version-pair images)
   t_upgrade_archive_reanchors_to_new_cluster_path
+  t_post_upgrade_statistics_rebuilt
   t_reanchor_stale_marker_after_upgrade
   t_reanchor_backfills_missing_anchor
   t_legacy_wal_regression_state_fields_migrate
