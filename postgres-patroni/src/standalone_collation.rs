@@ -40,7 +40,7 @@ pub struct Login {
 
 impl Login {
     /// The standalone server's superuser, from the service's variables.
-    fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         Login {
             user: std::env::var("POSTGRES_USER").unwrap_or_else(|_| "postgres".to_string()),
             password: std::env::var("POSTGRES_PASSWORD")
@@ -301,7 +301,7 @@ pub async fn reindex_stale_collation_indexes(
     Ok(out)
 }
 
-async fn wait_ready(login: &Login, deadline: Instant) -> bool {
+pub(crate) async fn wait_ready(login: &Login, deadline: Instant) -> bool {
     loop {
         if let Ok(client) = connect_as(login, "postgres").await {
             if let Ok(row) = client.query_one("SELECT pg_is_in_recovery()", &[]).await {
@@ -320,7 +320,7 @@ async fn wait_ready(login: &Login, deadline: Instant) -> bool {
 /// Wait for a staged post-upgrade ANALYZE before reindexing, as the
 /// standalone image does: both compete for the same I/O right after an
 /// upgrade.
-async fn wait_for_staged_analyze(prefix: &str, volume_root: &str) {
+pub(crate) async fn wait_for_staged_analyze(prefix: &str, volume_root: &str) {
     if !marker_flag(volume_root, "needsAnalyze") {
         return;
     }

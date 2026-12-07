@@ -582,6 +582,13 @@ async fn main() -> Result<()> {
         // them in stages once the server answers. In-process, as above.
         tokio::spawn(standalone_post_upgrade::analyze_after_upgrade(volume_root()));
 
+        // And its indexes were built by the previous major's collation
+        // library: check them, rebuild what depends on a changed collation.
+        tokio::spawn(standalone_post_upgrade::reindex_after_upgrade(
+            pgdata.clone(),
+            volume_root(),
+        ));
+
         // Collation-version repair: rebuild indexes whose collation library
         // changed under this volume, then refresh the recorded versions.
         // In-process for the same reason as the reaper above.
