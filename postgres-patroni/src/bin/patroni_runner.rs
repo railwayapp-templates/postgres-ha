@@ -19,6 +19,7 @@ use postgres_patroni::patroni::etcd_preflight::{
     etcd_password_source_variable, probe_etcd_credential, rejection_message, EtcdAuthProbe,
     REJECTION_PREFIX,
 };
+use postgres_patroni::patroni::log_relay;
 use postgres_patroni::patroni::preload;
 use postgres_patroni::patroni::rest_preflight::{
     divergence_message, rest_credential_diverges, DIVERGENCE_PREFIX,
@@ -869,12 +870,25 @@ async fn start_patroni(_config: &Config) -> Result<tokio::process::Child> {
         );
         command.env_remove(var);
     }
+    // Patroni's stderr, which the Postgres server inherits, goes through the
+    // runner so routine lines can leave it (see patroni::log_relay).
+    let log_pipe = log_relay::pipe();
+    let (log_read, stderr) = match log_pipe {
+        Some((read, write)) => (Some(read), Stdio::from(write)),
+        None => (None, Stdio::inherit()),
+    };
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .spawn()
         .context("Failed to start patroni")?;
+    // The runner's copy of the write end goes with `command`: the relay must
+    // see the stream end when the last writer does.
+    drop(command);
+    if let Some(read) = log_read {
+        log_relay::spawn(read);
+    }
 
     Ok(child)
 }
