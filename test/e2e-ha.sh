@@ -3710,6 +3710,101 @@ t_ha_reseed_marker_reclone() {
   teardown_scope "$scope"
 }
 
+# The incomplete-clone wipe is capped at 3 per volume so a clone that can
+# never complete (a volume too small for the primary) stops being wiped. The
+# cap is meant to count wipes that failed to produce a clone: a wipe whose
+# clone then completes must hand the budget back. The ledger used to be
+# cleared only by a boot that found pg_control, and a boot that wipes also
+# clones, so no such boot followed. Here a re-clone is interrupted four times,
+# each interruption followed by a clone that completes; the fourth boot must
+# wipe and re-clone like the first three instead of refusing.
+t_ha_clone_wipe_cap_ignores_wipes_that_led_to_a_clone() {
+  local t=t_ha_clone_wipe_cap_ignores_wipes_that_led_to_a_clone
+  local scope=t-wipecap-${PG_VERSION}
+  local pgdata=/var/lib/postgresql/data/pgdata
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  local n1 n2 n3
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || {
+    ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+  }
+  wait_for_replication "$scope" 2 240 || {
+    ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  }
+  local r="" c
+  for c in "$n1" "$n2" "$n3"; do [ "$c" = "$leader" ] || { r="$c"; break; }; done
+
+  # About 80 MB cloned at 4 MB/s: a 20 s window to interrupt the clone in.
+  docker exec "$leader" pgbench -i -q -s 4 -U postgres -h /var/run/postgresql postgres >/dev/null 2>&1 || {
+    ko "$t" "pgbench -i failed on $leader"; teardown_scope "$scope"; return
+  }
+  run_patroni_node "$scope" "$etcd_hosts" "$r" -e POSTGRES_BASEBACKUP_MAX_RATE=4M
+  wait_for_replication "$scope" 2 240 || {
+    ko "$t" "$r did not rejoin with the clone rate limit"; fail_dump "$t" "$r"; teardown_scope "$scope"; return
+  }
+
+  local round deadline posted cloning seen
+  for round in 1 2 3 4; do
+    # A member that has only just started streaming can still answer 503.
+    deadline=$(($(date +%s) + 60)); posted=0
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      if docker exec "$r" curl -sf -o /dev/null -X POST -H 'Content-Type: application/json' \
+           -d '{"force": true}' http://localhost:8008/reinitialize 2>/dev/null; then posted=1; break; fi
+      sleep 3
+    done
+    [ "$posted" -eq 1 ] || {
+      ko "$t" "round $round: POST /reinitialize was refused on $r for 60 s"; fail_dump "$t" "$r"; teardown_scope "$scope"; return
+    }
+    # backup_label is the first file pg_basebackup lays down and pg_control
+    # the last, so this is a clone in flight and not the wipe before it.
+    deadline=$(($(date +%s) + 90)); cloning=0
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      if docker exec "$r" sh -c "test -f $pgdata/backup_label && ! test -f $pgdata/global/pg_control" 2>/dev/null; then
+        cloning=1; break
+      fi
+      sleep 1
+    done
+    [ "$cloning" -eq 1 ] || {
+      ko "$t" "round $round: never saw the re-clone in flight"; fail_dump "$t" "$r"; teardown_scope "$scope"; return
+    }
+    docker kill "$r" >/dev/null && docker start "$r" >/dev/null
+
+    deadline=$(($(date +%s) + 120)); seen=0
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      seen=$(docker logs "$r" 2>&1 | grep -c "Incomplete clone detected" || true)
+      [ "$seen" -ge "$round" ] && break
+      sleep 2
+    done
+    if logs_contain "$r" "refusing to wipe again"; then
+      ko "$t" "round $round: the boot refused to wipe although every earlier wipe was followed by a complete clone"
+      fail_dump "$t" "$r"; teardown_scope "$scope"; return
+    fi
+    if [ "$seen" -lt "$round" ]; then
+      ko "$t" "round $round: the boot after the interrupted clone never reported an incomplete clone"
+      fail_dump "$t" "$r"; teardown_scope "$scope"; return
+    fi
+    if ! wait_for_replication "$scope" 2 300; then
+      ko "$t" "round $round: $r did not stream again after the wipe"
+      fail_dump "$t" "$r" "$leader"; teardown_scope "$scope"; return
+    fi
+    # The wrapper clears it on its next 5 s poll after Postgres is up.
+    deadline=$(($(date +%s) + 60))
+    while [ "$(date +%s)" -lt "$deadline" ] \
+          && docker exec "$r" test -f /var/lib/postgresql/data/.railway_clone_wipe_attempts 2>/dev/null; do
+      sleep 2
+    done
+    if docker exec "$r" test -f /var/lib/postgresql/data/.railway_clone_wipe_attempts 2>/dev/null; then
+      ko "$t" "round $round: the wipe ledger survived a clone that completed"
+      fail_dump "$t" "$r"; teardown_scope "$scope"; return
+    fi
+  done
+
+  ok "$t"
+  note "replica=$r: 4 interrupted re-clones, each wiped and re-cloned; ledger cleared after every completed clone"
+  teardown_scope "$scope"
+}
+
 # The other half of the reseed contract: the wipe must NEVER run without a
 # live clone source. A reseed marker + cross-major pgdata with no member
 # holding the DCS leader lock (etcd reachable, key absent — the state a
@@ -8904,6 +8999,7 @@ ALL_TESTS=(
   # refusal when the wipe would run without a live clone source
   t_ha_reseed_marker_reclone
   t_ha_reseed_wipe_unsafe_without_leader
+  t_ha_clone_wipe_cap_ignores_wipes_that_led_to_a_clone
   # the full major-upgrade choreography (real pg_upgrade of the leader's
   # volume + DCS initialize-key mitigation + paused reseeds + switchover),
   # plus two upgrades back to back over the previous hop's completed marker.

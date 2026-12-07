@@ -24,10 +24,11 @@ use postgres_patroni::patroni::rest_preflight::{
     divergence_message, rest_credential_diverges, DIVERGENCE_PREFIX,
 };
 use postgres_patroni::patroni::{
-    apply_credential_pin, credential_drift, credentials_from_env_requested,
-    generate_patroni_config, reconcile_pgbackrest_archive_config, run_monitoring_loop,
-    spawn_backup_watcher, spawn_self_heal_watcher, spawn_slot_recovery_watcher,
-    update_pg_hba_for_replication, Config, PinOutcome, PinSource, RestapiAddressSource,
+    apply_credential_pin, clear_clone_wipe_attempts, clone_wipe_ledger_path, credential_drift,
+    credentials_from_env_requested, generate_patroni_config, reconcile_pgbackrest_archive_config,
+    run_monitoring_loop, spawn_backup_watcher, spawn_self_heal_watcher,
+    spawn_slot_recovery_watcher, update_pg_hba_for_replication, Config, PinOutcome, PinSource,
+    RestapiAddressSource,
 };
 use postgres_patroni::pgbackrest::{derive_pgbackrest_repo_path, read_wal_level};
 use postgres_patroni::wal_archive::{
@@ -174,13 +175,6 @@ fn wipe_has_safe_clone_source(
 /// while still bounding the loop.
 const MAX_CLONE_WIPE_ATTEMPTS: u32 = 3;
 
-/// Ledger of incomplete-clone wipes, kept at the VOLUME ROOT rather than inside
-/// pgdata — the wipe empties pgdata, so a counter stored in there would reset
-/// itself on every pass and could never bound anything.
-fn clone_wipe_ledger_path(volume_root: &str) -> String {
-    format!("{}/.railway_clone_wipe_attempts", volume_root)
-}
-
 /// Wipes recorded so far. An unreadable or malformed ledger reads as 0: the gate
 /// may only ever *block* a destructive action, so when in doubt it must not be
 /// the thing that stops a legitimate first recovery.
@@ -197,20 +191,6 @@ fn record_clone_wipe_attempt(volume_root: &str, attempts: u32) {
     let path = clone_wipe_ledger_path(volume_root);
     if let Err(e) = fs::write(&path, attempts.to_string()) {
         warn!(path = %path, error = %e, "Failed to record clone-wipe attempt; the wipe cap may not hold");
-    }
-}
-
-/// Called once a complete clone is observed (pg_control present). The volume is
-/// healthy, so the previous wipes did their job and must not count against a
-/// future, unrelated interruption.
-fn clear_clone_wipe_attempts(volume_root: &str) {
-    let path = clone_wipe_ledger_path(volume_root);
-    if Path::new(&path).exists() {
-        if let Err(e) = fs::remove_file(&path) {
-            warn!(path = %path, error = %e, "Failed to clear the clone-wipe ledger");
-        } else {
-            info!("Complete clone present — cleared the clone-wipe ledger");
-        }
     }
 }
 
