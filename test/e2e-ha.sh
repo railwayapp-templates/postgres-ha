@@ -1914,6 +1914,68 @@ t_ha_postgis_on_replicas() {
   teardown_scope "$scope"
 }
 
+# pgmq ships on every member as files only (no shared library, nothing
+# preloaded). A queue is ordinary replicated tables, so a message sent on the
+# leader is still there, unread, for the member a switchover promotes, and
+# that member's own copy of the extension's functions reads it and takes the
+# next one. Upstream supports Postgres 15 and newer.
+t_ha_pgmq_survives_switchover() {
+  local t=t_ha_pgmq_survives_switchover
+  if [ "$PG_VERSION" -lt 15 ]; then
+    ok "$t"; note "skipped: pgmq ships from Postgres 15"; return
+  fi
+  local scope=t-pgmq-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  if ! psql_leader "$leader" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pgmq" \
+       -c "SELECT pgmq.create('jobs')" \
+       -c "SELECT pgmq.send('jobs', '{\"n\": 1}')" >/dev/null 2>&1; then
+    ko "$t" "CREATE EXTENSION pgmq / create / send failed on the leader"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+
+  local member candidate=""
+  for member in "$n1" "$n2" "$n3"; do
+    if [ "$member" != "$leader" ]; then candidate="$member"; break; fi
+  done
+  local deadline=$(($(date +%s) + 60)) found=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ "$(docker exec -u postgres "$candidate" psql -tAc "SELECT queue_length FROM pgmq.metrics('jobs')" 2>/dev/null)" = "1" ]; then
+      found=1; break
+    fi
+    sleep 2
+  done
+  [ "$found" = "1" ] || { ko "$t" "the queue and its message did not replicate to $candidate"; fail_dump "$t" "$candidate"; teardown_scope "$scope"; return; }
+
+  local old_leader="$leader"
+  if ! docker exec "$old_leader" patronictl -c /etc/patroni/patroni.yml switchover "$scope" \
+       --leader "$old_leader" --candidate "$candidate" --force >/dev/null 2>&1; then
+    ko "$t" "switchover to $candidate failed"; fail_dump "$t" "$candidate" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  leader=$(wait_for_new_leader "$old_leader" 180 "$n1" "$n2" "$n3") || { ko "$t" "no leader after the switchover"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_pg_accepting "$leader" 120 || { ko "$t" "$leader not accepting after the switchover"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  local got=""
+  deadline=$(($(date +%s) + 60))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    got=$(psql_leader "$leader" -tAc "SELECT message->>'n' FROM pgmq.read('jobs', 30, 1)" 2>/dev/null)
+    [ -n "$got" ] && break
+    sleep 2
+  done
+  assert_eq "$got" "1" "the new leader reads the message sent before the switchover" || { ko "$t" ""; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  psql_leader "$leader" -v ON_ERROR_STOP=1 -c "SELECT pgmq.send('jobs', '{\"n\": 2}')" >/dev/null 2>&1 \
+    || { ko "$t" "send failed on the new leader"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  assert_eq "$(psql_leader "$leader" -tAc "SELECT queue_length FROM pgmq.metrics('jobs')" 2>/dev/null)" "2" "the queue takes new messages on the new leader" || { ko "$t" ""; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  ok "$t"
+  note "queue created on $old_leader; $leader read its message and took a new one after the switchover"
+  teardown_scope "$scope"
+}
+
 # A cluster whose members run different images, the state a rolling redeploy,
 # the PITR enable flow (replicas first, switchover, former leader last) or a
 # member pinned to an older tag leaves for a while. The two older members run
@@ -8820,6 +8882,7 @@ ALL_TESTS=(
   t_ha_pgaudit_preloaded_by_image
   t_ha_pg_cron_preloaded_by_image
   t_ha_postgis_on_replicas
+  t_ha_pgmq_survives_switchover
   t_ha_mixed_image_preload
   t_ha_per_cluster_path_marker
   t_ha_recovery_source_conf_isolation

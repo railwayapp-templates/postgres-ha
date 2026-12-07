@@ -61,6 +61,21 @@ FROM scratch AS rust-binaries
 COPY --from=rust-builder-local-output / /
 
 # ============================================================
+# pgmq (mirrors postgres-ssl): no PGDG package, so its files come from the
+# upstream release tarball, pinned by version AND checksum: a re-cut tarball
+# fails the build instead of changing what ships. It is SQL and PL/pgSQL
+# only (no shared library, nothing to preload), so installing it is copying
+# files (install-pgmq.sh, a copy of postgres-ssl's); this stage keeps the
+# tarball out of the image's layers. A version bump moves both ARGs together.
+# ============================================================
+FROM postgres:${POSTGRES_IMAGE_TAG}-${DEBIAN_RELEASE} AS pgmq
+ARG PGMQ_VERSION=1.13.2
+ARG PGMQ_SHA256=a09f6db254a72a8b240f7071f8adf6540108cd959adf0f7ddfcfa118ee345ccc
+ADD --checksum=sha256:${PGMQ_SHA256} https://github.com/pgmq/pgmq/archive/refs/tags/v${PGMQ_VERSION}.tar.gz /pgmq.tar.gz
+COPY --chmod=755 postgres-patroni/install-pgmq.sh /usr/local/bin/install-pgmq.sh
+RUN install-pgmq.sh /pgmq.tar.gz /out
+
+# ============================================================
 # Final stage: PostgreSQL with Patroni HA
 # ============================================================
 FROM postgres:${POSTGRES_IMAGE_TAG}-${DEBIAN_RELEASE} AS ha
@@ -155,6 +170,12 @@ RUN echo "refresh key: ${APT_REFRESH}" \
     && echo "postgis: postgresql-${POSTGRES_VERSION}-postgis-3=${POSTGIS_VERSION}" \
     && apt-mark unhold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
+
+# pgmq's files, on the majors upstream supports (Postgres 15 and newer).
+RUN --mount=type=bind,from=pgmq,source=/out,target=/pgmq \
+    if [ "${POSTGRES_VERSION}" -ge 15 ]; then \
+      cp /pgmq/* "/usr/share/postgresql/${POSTGRES_VERSION}/extension/"; \
+    fi
 
 # Allow postgres user to execute specific commands as root
 RUN echo "postgres ALL=(root) NOPASSWD: /usr/bin/mkdir, /bin/chown, /bin/chmod, /usr/bin/openssl" > /etc/sudoers.d/postgres
