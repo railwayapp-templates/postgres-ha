@@ -973,6 +973,18 @@ ghcr.io/railwayapp/postgres-ha/etcd:3.5.16
 ghcr.io/railwayapp/postgres-ha/haproxy:3.2
 ```
 
+### Base distro
+
+`postgres-patroni` builds `FROM postgres:<tag>-${DEBIAN_RELEASE}`, with
+`DEBIAN_RELEASE` pinned in `postgres-patroni/Dockerfile`: `trixie` (Debian 13,
+glibc 2.41) for every major.
+
+The unsuffixed upstream tag (`postgres:17`) follows whichever Debian release
+upstream currently prefers. A new glibc orders text differently, so an index
+on a text column built under the old glibc is in the wrong order for the new
+one, and rows stop being found through it. Moving `DEBIAN_RELEASE` is a
+change for a PR of its own.
+
 ## Support
 
 - **Issues**: https://github.com/railwayapp/postgres-ha/issues
