@@ -1,4 +1,4 @@
-ARG ETCD_VERSION=3.6.6
+ARG ETCD_VERSION=3.6.17
 
 # ============================================================
 # Rust builder stage: Compile etcd-entrypoint binary (musl)
