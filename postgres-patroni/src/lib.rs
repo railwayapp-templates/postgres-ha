@@ -87,10 +87,17 @@ pub async fn sudo_command(args: &[&str]) -> Result<()> {
 /// refuses to load any other way (its `_PG_init` errors outside
 /// shared_preload_libraries, so `CREATE EXTENSION pgaudit` — the dashboard's
 /// Install button — only works when it is already here) while costing nothing
-/// until `pgaudit.log` is set. Standalone mode writes them into the config
+/// until `pgaudit.log` is set. pg_cron for the same reason as pgaudit: its
+/// scheduler is a background worker that only starts from
+/// shared_preload_libraries. `cron.database_name` is left at pg_cron's
+/// default, the postgres database: the launcher holds a session in that
+/// database from boot, extension created or not, and a session blocks
+/// DROP DATABASE, CREATE DATABASE ... TEMPLATE and ALTER DATABASE ... RENAME
+/// there, which pointing it at the application database would take away
+/// from every cluster. Standalone mode writes them into the config
 /// files below; Patroni mode renders it into each member's own patroni.yml
 /// on top of the DCS list (patroni/preload.rs), never into DCS itself.
-pub const IMAGE_PRELOAD_LIBRARIES: [&str; 2] = ["pg_stat_statements", "pgaudit"];
+pub const IMAGE_PRELOAD_LIBRARIES: [&str; 3] = ["pg_stat_statements", "pgaudit", "pg_cron"];
 
 fn is_preload_assignment(line: &str) -> bool {
     let trimmed = line.trim_start();
@@ -317,7 +324,7 @@ mod preload_tests {
     #[test]
     fn fresh_volume_is_left_alone() {
         let dir = pgdata(
-            "#shared_preload_libraries = ''\nshared_preload_libraries = 'pg_stat_statements,pgaudit'\n",
+            "#shared_preload_libraries = ''\nshared_preload_libraries = 'pg_stat_statements,pgaudit,pg_cron'\n",
             Some("max_connections = '500'\n"),
         );
         ensure_image_preload_libraries(dir.path().to_str().unwrap()).unwrap();
@@ -336,7 +343,20 @@ mod preload_tests {
         ensure_image_preload_libraries(dir.path().to_str().unwrap()).unwrap();
         assert_eq!(
             value(&dir, "postgresql.conf"),
-            ["pg_stat_statements", "pgaudit"]
+            ["pg_stat_statements", "pgaudit", "pg_cron"]
+        );
+    }
+
+    #[test]
+    fn volume_from_before_pg_cron_gets_it_appended() {
+        let dir = pgdata(
+            "shared_preload_libraries = 'pg_stat_statements,pgaudit'\n",
+            None,
+        );
+        ensure_image_preload_libraries(dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            value(&dir, "postgresql.conf"),
+            ["pg_stat_statements", "pgaudit", "pg_cron"]
         );
     }
 
@@ -346,20 +366,20 @@ mod preload_tests {
         ensure_image_preload_libraries(dir.path().to_str().unwrap()).unwrap();
         assert_eq!(
             value(&dir, "postgresql.conf"),
-            ["auto_explain", "pg_stat_statements", "pgaudit"]
+            ["auto_explain", "pg_stat_statements", "pgaudit", "pg_cron"]
         );
     }
 
     #[test]
     fn operator_auto_conf_list_is_repaired_by_element_not_by_substring() {
         let dir = pgdata(
-            "shared_preload_libraries = 'pg_stat_statements,pgaudit'\n",
+            "shared_preload_libraries = 'pg_stat_statements,pgaudit,pg_cron'\n",
             Some("pgaudit.log = 'ddl'\nshared_preload_libraries = 'pg_stat_statements'\n"),
         );
         ensure_image_preload_libraries(dir.path().to_str().unwrap()).unwrap();
         assert_eq!(
             value(&dir, "postgresql.auto.conf"),
-            ["pg_stat_statements", "pgaudit"]
+            ["pg_stat_statements", "pgaudit", "pg_cron"]
         );
         let conf = fs::read_to_string(dir.path().join("postgresql.conf")).unwrap();
         assert_eq!(conf.matches("shared_preload_libraries").count(), 1);

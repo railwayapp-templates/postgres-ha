@@ -134,6 +134,12 @@ pub fn generate_patroni_config(config: &Config, wal_level: &str) -> String {
         None => String::new(),
     };
 
+    // pg_cron runs each job over a libpq connection to `cron.host`, by
+    // default localhost over TCP, with no password. pg_hba below asks TCP
+    // clients for scram and trusts only the unix socket, so the template
+    // points cron.host at the socket directory. A member's own setting like
+    // the preload list: only an image that ships pg_cron reads it.
+
     // The key exchange groups are this member's own setting for the same
     // reason: what its OpenSSL can offer is a property of its image.
     let ssl_groups_param = match &config.ssl_groups {
@@ -261,6 +267,7 @@ postgresql:
     database: "{app_db_dq}"
   parameters:
     unix_socket_directories: /var/run/postgresql
+    cron.host: /var/run/postgresql
     ssl: "on"
     ssl_cert_file: "{certs_dir}/server.crt"
     ssl_key_file: "{certs_dir}/server.key"
@@ -456,13 +463,22 @@ mod tests {
                 .expect("rendered patroni.yml must stay parseable")
         };
         let parsed = parse(&Config {
-            member_preload_libraries: Some("auto_explain,pg_stat_statements,pgaudit".into()),
+            member_preload_libraries: Some(
+                "auto_explain,pg_stat_statements,pgaudit,pg_cron".into(),
+            ),
             ..test_config(Some("bucket"))
         });
         assert_eq!(
             parsed["postgresql"]["parameters"]["shared_preload_libraries"].as_str(),
-            Some("auto_explain,pg_stat_statements,pgaudit")
+            Some("auto_explain,pg_stat_statements,pgaudit,pg_cron")
         );
+        // pg_cron's jobs connect where pg_hba trusts them: the unix socket.
+        assert_eq!(
+            parsed["postgresql"]["parameters"]["cron.host"].as_str(),
+            parsed["postgresql"]["parameters"]["unix_socket_directories"].as_str()
+        );
+        assert!(generate_patroni_config(&test_config(None), "replica")
+            .contains("    - local all all trust\n"));
         // An older image reading this DCS value must find every library in it.
         assert_eq!(
             parsed["bootstrap"]["dcs"]["postgresql"]["parameters"]["shared_preload_libraries"]

@@ -525,6 +525,41 @@ put it in the DCS list (`patronictl edit-config -p
 "shared_preload_libraries=pg_stat_statements,<yours>"`); each member loads it,
 with the image libraries appended, on its next boot (a redeploy).
 
+The image also ships [pg_cron](https://github.com/citusdata/pg_cron) (PGDG's
+`postgresql-<major>-cron`, pinned at its 1.6 minor), preloaded per member the
+same way as pgaudit, because its scheduler is a background worker that only
+starts from `shared_preload_libraries`. It lives in pg_cron's default
+database, `postgres`: create the extension there, on the primary, and
+schedule jobs into any database.
+
+```sql
+-- connected to the postgres database
+CREATE EXTENSION pg_cron;
+SELECT cron.schedule_in_database('nightly-vacuum', '0 3 * * *', 'VACUUM ANALYZE', 'railway');
+```
+
+The scheduler runs on the primary only. After a failover or switchover the
+new primary starts its own and carries on with the same jobs, which live in
+replicated tables. Each job runs over a connection with no password, which
+the cluster's `pg_hba.conf` only accepts on the unix socket, so every member
+sets `cron.host` to the socket directory.
+
+The image does not point `cron.database_name` at the application database
+because the launcher holds a session in its database from boot, whether or
+not the extension is created, and that session blocks `DROP DATABASE`,
+`CREATE DATABASE ... TEMPLATE` and `ALTER DATABASE ... RENAME` there (and so
+`pg_restore --clean --create`). To move it anyway, `patronictl edit-config -p
+"cron.database_name=railway"` and restart the members (`ALTER SYSTEM` and a
+restart in standalone mode); the database must exist, or the launcher exits
+and is restarted every second with a `FATAL` line each time.
+
+Schedules are in GMT unless `cron.timezone` says otherwise. The launcher
+takes one of the `max_worker_processes` slots. A restored copy or a PITR
+fork carries the source's `cron.job` rows and runs the same jobs against its
+own data: unschedule there what should not run twice. A major version
+upgrade needs the upgrade job image to carry pg_cron for both majors, which
+postgres-ssl's `Dockerfile.upgrade` does.
+
 ### Scaling HAProxy
 
 HAProxy is stateless and can be scaled horizontally via Railway replicas:

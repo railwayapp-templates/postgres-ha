@@ -446,8 +446,8 @@ async fn main() -> Result<()> {
             warn!(error = %e, "Failed to set max_connections in postgresql.auto.conf");
         }
 
-        // Ensure the image's preload libraries (pg_stat_statements, pgaudit)
-        // are configured on volumes initialized before they were
+        // Ensure the image's preload libraries (pg_stat_statements, pgaudit,
+        // pg_cron) are configured on volumes initialized before they were
         if let Err(e) = ensure_image_preload_libraries(&pgdata) {
             warn!(error = %e, "Failed to configure the image preload libraries");
         }
@@ -495,6 +495,17 @@ async fn main() -> Result<()> {
             );
             args.push("-c".to_string());
             args.push("wal_level=logical".to_string());
+        }
+
+        // pg_cron runs each job over a libpq connection to `cron.host`, by
+        // default localhost over TCP with no password. A fresh standalone
+        // volume trusts loopback, but one that was a Patroni member keeps the
+        // cluster's pg_hba.conf, which asks TCP clients for scram and trusts
+        // only the unix socket. The socket works on both, and it is what
+        // Patroni mode renders (patroni/yaml.rs).
+        if !args.iter().any(|a| a.starts_with("cron.host=")) {
+            args.push("-c".to_string());
+            args.push("cron.host=/var/run/postgresql".to_string());
         }
 
         let log_to_stdout = log_to_stdout_requested(env::var("LOG_TO_STDOUT").ok().as_deref());

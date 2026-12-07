@@ -85,6 +85,13 @@ ARG PGVECTOR_PKG_VERSION=0.8.*
 # so every major takes 3.7). Its build is picked by postgis-newest-loadable.sh,
 # which checks that the library loads on the held minor (copy of postgres-ssl's).
 ARG POSTGIS_PKG_VERSION=3.7.*
+# pg_cron is pinned at its minor like pgvector (mirrors postgres-ssl). The
+# image preloads it next to pgaudit (patroni/preload.rs; init-ssl.sh +
+# postgres-wrapper in standalone mode): its scheduler is a background worker
+# that only starts from shared_preload_libraries, so CREATE EXTENSION pg_cron
+# could not work otherwise. cron.database_name stays at pg_cron's default,
+# the postgres database (see README "Extensions" for why).
+ARG PG_CRON_PKG_VERSION=1.6.*
 # pgaudit is deliberately NOT version-pinned (mirrors postgres-ssl). Upstream
 # keeps one release branch per Postgres major (1.5 for 13, 1.6 for 14, 1.7
 # for 15, 16.x for 16, 17.x for 17, ...) and pgdg's postgresql-<major>-pgaudit
@@ -130,7 +137,8 @@ RUN echo "refresh key: ${APT_REFRESH}" \
        } \
     && PGVECTOR_PKG=$(newest_installable "postgresql-${POSTGRES_VERSION}-pgvector" "${PGVECTOR_PKG_VERSION}") \
     && PGAUDIT_PKG=$(newest_installable "postgresql-${POSTGRES_VERSION}-pgaudit" "*") \
-    && echo "extensions: ${PGVECTOR_PKG} ${PGAUDIT_PKG}" \
+    && PG_CRON_PKG=$(newest_installable "postgresql-${POSTGRES_VERSION}-cron" "${PG_CRON_PKG_VERSION}") \
+    && echo "extensions: ${PGVECTOR_PKG} ${PGAUDIT_PKG} ${PG_CRON_PKG}" \
     && apt-get install -y --no-install-recommends \
     openssl \
     sudo \
@@ -142,6 +150,7 @@ RUN echo "refresh key: ${APT_REFRESH}" \
     jq \
     "${PGVECTOR_PKG}" \
     "${PGAUDIT_PKG}" \
+    "${PG_CRON_PKG}" \
     && POSTGIS_VERSION="$(postgis-newest-loadable.sh "${POSTGRES_VERSION}" "${POSTGIS_PKG_VERSION}")" \
     && echo "postgis: postgresql-${POSTGRES_VERSION}-postgis-3=${POSTGIS_VERSION}" \
     && apt-mark unhold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \

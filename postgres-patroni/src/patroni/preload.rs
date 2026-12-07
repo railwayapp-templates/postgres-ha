@@ -197,25 +197,28 @@ mod tests {
     fn dcs_entries_come_first_and_image_libraries_are_appended() {
         assert_eq!(
             member_preload_libraries(Some("pg_stat_statements")),
-            "pg_stat_statements,pgaudit"
+            "pg_stat_statements,pgaudit,pg_cron"
         );
         assert_eq!(
             member_preload_libraries(Some("auto_explain")),
-            "auto_explain,pg_stat_statements,pgaudit"
+            "auto_explain,pg_stat_statements,pgaudit,pg_cron"
         );
         assert_eq!(
             member_preload_libraries(Some("'pg_stat_statements', \"timescaledb\"")),
-            "pg_stat_statements,timescaledb,pgaudit"
+            "pg_stat_statements,timescaledb,pgaudit,pg_cron"
         );
         assert_eq!(
-            member_preload_libraries(Some("pgaudit, pg_stat_statements")),
-            "pgaudit,pg_stat_statements",
+            member_preload_libraries(Some("pg_cron, pgaudit, pg_stat_statements")),
+            "pg_cron,pgaudit,pg_stat_statements",
             "already complete: order kept, nothing doubled"
         );
-        assert_eq!(member_preload_libraries(None), "pg_stat_statements,pgaudit");
+        assert_eq!(
+            member_preload_libraries(None),
+            "pg_stat_statements,pgaudit,pg_cron"
+        );
         assert_eq!(
             member_preload_libraries(Some("")),
-            "pg_stat_statements,pgaudit"
+            "pg_stat_statements,pgaudit,pg_cron"
         );
     }
 
@@ -224,11 +227,11 @@ mod tests {
         assert_eq!(local_preload_value(&DcsPreload::Unreachable), None);
         assert_eq!(
             local_preload_value(&DcsPreload::NoConfig).as_deref(),
-            Some("pg_stat_statements,pgaudit")
+            Some("pg_stat_statements,pgaudit,pg_cron")
         );
         assert_eq!(
             local_preload_value(&DcsPreload::Set(Some("auto_explain".into()))).as_deref(),
-            Some("auto_explain,pg_stat_statements,pgaudit")
+            Some("auto_explain,pg_stat_statements,pgaudit,pg_cron")
         );
     }
 
