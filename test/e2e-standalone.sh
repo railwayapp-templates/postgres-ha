@@ -4599,6 +4599,125 @@ t_post_upgrade_statistics_rebuilt() {
   docker volume rm "$vol" >/dev/null
 }
 
+# pg_upgrade keeps index files as they are, so the new major's collation
+# library may differ from the one that built them. The upgrade job records
+# that as needsReindex, and the first boot of the new major checks every
+# database: it rebuilds exactly the indexes that depend on a changed
+# collation, only then refreshes the recorded versions, and clears the flag.
+# While the flag is up the boot-time collation repair stands down, so a flag
+# nothing clears switches that repair off for good.
+#
+# Same base distro on both majors is the zero-work path. A faked
+# datcollversion plus a faked named-collation version, with the flag re-armed,
+# forces the rebuild path across the awkward shapes: an exclusion-constraint
+# index (no CONCURRENTLY support), quote-needing schema, index and collation
+# names, and a partitioned index (leaves rebuilt, parent skipped).
+t_post_upgrade_reindex_self_heals() {
+  local t=t_post_upgrade_reindex_self_heals
+  local name=t-upg-reindex-${PG_VERSION}
+  local vol=${name}-vol
+  if ! ensure_upgrade_images; then
+    ko "$t" "could not build the upgrade-pair images"
+    return
+  fi
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker run -d --name "$name" --label postgres-ha-standalone-e2e=1 --network "$NET" \
+    -e POSTGRES_PASSWORD=test -e "PGDATA=$PGDATA_IN_VOLUME" \
+    -v "$vol:/var/lib/postgresql/data" "$UPG_FROM_IMAGE" >/dev/null
+  wait_for_log_line "$name" "init process complete" 120 \
+    || { ko "$t" "source major (${UPG_FROM_VERSION}) initdb did not complete"; fail_dump "$t" "$name"; return; }
+  wait_for_pg "$name" || { ko "$t" "source major (${UPG_FROM_VERSION}) did not start"; fail_dump "$t" "$name"; return; }
+  cd_psql_must "$name" "CREATE TABLE ct(a text); INSERT INTO ct SELECT g::text FROM generate_series(1,500) g; CREATE INDEX ct_a_idx ON ct(a)" \
+    && cd_psql_must "$name" "CREATE EXTENSION btree_gist; CREATE TABLE ex(r text, EXCLUDE USING gist (r WITH =)); INSERT INTO ex VALUES ('ea'), ('eb')" \
+    && cd_psql_must "$name" "CREATE SCHEMA \"Weird Schema\"; CREATE COLLATION \"Weird Schema\".\"my coll\" (provider = icu, locale = 'en-US'); CREATE TABLE \"Weird Schema\".\"w t\"(a text COLLATE \"Weird Schema\".\"my coll\"); INSERT INTO \"Weird Schema\".\"w t\" VALUES ('x1'), ('x2'); CREATE INDEX \"w idx\" ON \"Weird Schema\".\"w t\"(a)" \
+    && cd_psql_must "$name" "CREATE TABLE pt(a text) PARTITION BY LIST (a); CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN ('x','y'); INSERT INTO pt VALUES ('x'),('y'); CREATE INDEX pt_a_idx ON pt(a)" \
+    || { ko "$t" "could not seed the source database"; fail_dump "$t" "$name"; return; }
+  stop_pg_clean "$name" "$PGDATA_IN_VOLUME"
+
+  run_upgrade_job "$vol" upgrade
+  if [ "$JOB_RC" != "0" ]; then
+    ko "$t" "upgrade job failed (rc=${JOB_RC})"
+    echo "$JOB_OUT" | tail -20
+    return
+  fi
+
+  local flag_cmd="jq -r '.needsReindex' $UPGRADE_MARKER_IN_VOLUME"
+  local flag
+  flag=$(in_stopped_volume "$vol" "$flag_cmd" 2>/dev/null)
+  assert_eq "$flag" "true" "test setup: the upgrade job left needsReindex set" || { ko "$t" ""; return; }
+
+  docker run -d --name "$name" --label postgres-ha-standalone-e2e=1 --network "$NET" \
+    -e POSTGRES_PASSWORD=test -e "PGDATA=$PGDATA_IN_VOLUME" \
+    -v "$vol:/var/lib/postgresql/data" "$IMAGE" >/dev/null
+  wait_for_pg "$name" || { ko "$t" "upgraded database (${PG_VERSION}) did not start"; fail_dump "$t" "$name"; return; }
+
+  local deadline=$(($(date +%s) + 180))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    flag=$(docker exec "$name" sh -c "$flag_cmd" 2>/dev/null)
+    [ "$flag" = "false" ] && break
+    sleep 3
+  done
+  assert_eq "$flag" "false" "needsReindex after the first boot of the new major" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # The rebuild and the staged ANALYZE deadlock when they overlap, so the
+  # reindex must have waited: its first index touch, or its zero-work
+  # verdict, follows the statistics rebuild's last line.
+  local logs analyze_done reindex_start
+  logs=$(docker logs "$name" 2>&1)
+  assert_contains "$logs" "reindex waits for the staged statistics rebuild" "the reindex saw the pending statistics rebuild and waited" || { ko "$t" ""; return; }
+  analyze_done=$(echo "$logs" | grep -n "post-upgrade: statistics rebuild complete" | head -1 | cut -d: -f1)
+  reindex_start=$(echo "$logs" | grep -nE "post-upgrade: (reindexing |reindexed [0-9]+ collation-dependent|no collation-dependent indexes to rebuild|collation library unchanged)" | head -1 | cut -d: -f1)
+  if [ -z "$analyze_done" ] || [ -z "$reindex_start" ] || [ "$analyze_done" -ge "$reindex_start" ]; then
+    ko "$t" "expected the statistics rebuild to complete (line ${analyze_done:-none}) before the reindex touched an index (line ${reindex_start:-none})"
+    fail_dump "$t" "$name"
+    return
+  fi
+  if echo "$logs" | grep "deadlock detected" >/dev/null; then
+    ko "$t" "the statistics rebuild and the reindex deadlocked"; fail_dump "$t" "$name"; return
+  fi
+
+  # Force the stale shape and re-arm the flag: the next boot must rebuild
+  # the dependent indexes and only then refresh the stamps.
+  cd_psql_must "$name" "SET allow_system_table_mods = on; UPDATE pg_database SET datcollversion = '0.fake' WHERE datname = current_database()" \
+    && cd_psql_must "$name" "SET allow_system_table_mods = on; UPDATE pg_collation SET collversion = '0.fake' WHERE collname = 'my coll'" \
+    || { ko "$t" "could not fake the recorded collation versions"; return; }
+  docker exec "$name" sh -c "jq '.needsReindex = true' $UPGRADE_MARKER_IN_VOLUME > /tmp/m && cat /tmp/m > $UPGRADE_MARKER_IN_VOLUME" \
+    || { ko "$t" "could not re-arm needsReindex"; return; }
+  local since
+  since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  docker restart "$name" >/dev/null
+  wait_for_pg "$name" || { ko "$t" "did not come back after the restart"; fail_dump "$t" "$name"; return; }
+  deadline=$(($(date +%s) + 180))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    flag=$(docker exec "$name" sh -c "$flag_cmd" 2>/dev/null)
+    [ "$flag" = "false" ] && break
+    sleep 3
+  done
+  assert_eq "$flag" "false" "needsReindex after the forced rebuild" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  logs=$(docker logs --since "$since" "$name" 2>&1)
+  assert_contains "$logs" "post-upgrade: " "the post-upgrade reindex ran on the second boot" || { ko "$t" ""; return; }
+  assert_contains "$logs" "reindexing" "a stale-dependent index was rebuilt" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  assert_contains "$logs" "non-concurrently (exclusion constraint" "the exclusion index took the non-concurrent path" || { ko "$t" ""; return; }
+  assert_contains "$logs" '"Weird Schema"."w idx"' "the quote-needing index was rebuilt" || { ko "$t" ""; return; }
+  assert_contains "$logs" "pt1_a_idx" "the partition leaf index was rebuilt" || { ko "$t" ""; return; }
+  if echo "$logs" | grep "public.pt_a_idx " >/dev/null; then
+    ko "$t" "the partitioned parent index was rebuilt (the leaves carry the storage)"; return
+  fi
+  local default_current named_current
+  default_current=$(cd_psql_in "$name" "SELECT (datcollversion IS NOT DISTINCT FROM pg_database_collation_actual_version(oid))::int FROM pg_database WHERE datname = current_database()")
+  named_current=$(cd_psql_in "$name" "SELECT (collversion IS NOT DISTINCT FROM pg_collation_actual_version(oid))::int FROM pg_collation WHERE collname = 'my coll'")
+  assert_eq "$default_current" "1" "default collation version refreshed after the rebuild" || { ko "$t" ""; return; }
+  assert_eq "$named_current" "1" "named collation version refreshed after the rebuild" || { ko "$t" ""; return; }
+  assert_eq "$(cd_psql_in "$name" "SELECT count(*) FROM ct WHERE a = '250'")" "1" "the rebuilt index answers queries" || { ko "$t" ""; return; }
+  assert_eq "$(cd_psql_in "$name" "SELECT count(*) FROM \"Weird Schema\".\"w t\" WHERE a = 'x1'")" "1" "the quoted-collation index answers queries" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 # The same upgrade, but with the previous cluster's pgbackrest state surviving
 # into the upgraded data directory: a stale repo-path marker, its anchor, a
 # backup state claiming a recent full, and a stale async spool status.
@@ -6708,6 +6827,7 @@ ALL_TESTS=(
   # major-upgrade archive re-anchor (these build their own version-pair images)
   t_upgrade_archive_reanchors_to_new_cluster_path
   t_post_upgrade_statistics_rebuilt
+  t_post_upgrade_reindex_self_heals
   t_reanchor_stale_marker_after_upgrade
   t_reanchor_backfills_missing_anchor
   t_post_upgrade_settings_restored
