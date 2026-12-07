@@ -42,11 +42,21 @@ jobs:
           cache-from: type=gha,scope=patroni-pg${{ matrix.pg_version }}
           cache-to: type=gha,scope=patroni-pg${{ matrix.pg_version }},mode=max
 
+      # The same etcd patch release the build workflow would publish today.
+      - name: Resolve etcd version
+        id: etcd
+        run: |
+          set -euo pipefail
+          VERSION=$(./.github/scripts/etcd-latest-version.sh)
+          echo "etcd ${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
       - name: Build etcd image
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./etcd/Dockerfile
+          build-args: ETCD_VERSION=${{ steps.etcd.outputs.version }}
           platforms: linux/amd64
           tags: postgres-ha-etcd-test:latest
           load: true
@@ -118,11 +128,21 @@ jobs:
           cache-from: type=gha,scope=patroni-pg18
           cache-to: type=gha,scope=patroni-pg18,mode=max
 
+      # The same etcd patch release the build workflow would publish today.
+      - name: Resolve etcd version
+        id: etcd
+        run: |
+          set -euo pipefail
+          VERSION=$(./.github/scripts/etcd-latest-version.sh)
+          echo "etcd ${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
       - name: Build etcd image
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./etcd/Dockerfile
+          build-args: ETCD_VERSION=${{ steps.etcd.outputs.version }}
           platforms: linux/amd64
           tags: postgres-ha-etcd-test:latest
           load: true
@@ -279,11 +299,21 @@ jobs:
           cache-from: type=gha,scope=patroni-pg${{ matrix.chain_from_version }}
           cache-to: type=gha,scope=patroni-pg${{ matrix.chain_from_version }},mode=max
 
+      # The same etcd patch release the build workflow would publish today.
+      - name: Resolve etcd version
+        id: etcd
+        run: |
+          set -euo pipefail
+          VERSION=$(./.github/scripts/etcd-latest-version.sh)
+          echo "etcd ${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
       - name: Build etcd image
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           file: ./etcd/Dockerfile
+          build-args: ETCD_VERSION=${{ steps.etcd.outputs.version }}
           platforms: linux/amd64
           tags: postgres-ha-etcd-test:latest
           load: true
