@@ -4732,6 +4732,59 @@ t_post_upgrade_reindex_self_heals() {
 #
 # Everything asserted here is boot-time behavior: the flip happens before
 # postgres starts, so no WAL is ever pushed at the stale path.
+t_post_upgrade_old_data_dir_reclaimed() {
+  # The data directory an upgrade replaced stays beside the new one for
+  # rollback. It must survive a normal boot (a day's retention), and once
+  # the retention has passed and the upgraded server answers it is removed
+  # and the marker records when. Without that the volume holds two copies
+  # of the database for good.
+  local t=t_post_upgrade_old_data_dir_reclaimed
+  local name=t-upg-reclaim-${PG_VERSION}
+  local vol=${name}-vol
+  local old_dir="${PGDATA_IN_VOLUME}.old-${UPG_FROM_VERSION}"
+  if ! ensure_upgrade_images; then
+    ko "$t" "could not build the upgrade-pair images"
+    return
+  fi
+  seed_upgraded_volume "$t" "$name" "$vol" || return
+  in_stopped_volume "$vol" "test -d $old_dir" \
+    || { ko "$t" "test setup: the upgrade job left no $old_dir"; return; }
+
+  # Default retention: kept.
+  run_archiving_pg_fast_watcher "$name" "$vol" -e "PGDATA=$PGDATA_IN_VOLUME"
+  wait_for_pg "$name" || { ko "$t" "upgraded database (${PG_VERSION}) did not start"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "for rollback; reclaiming in" 30 \
+    || { ko "$t" "no 'keeping ... for rollback' line on a normal boot"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" test -d "$old_dir" \
+    || { ko "$t" "the old data directory was removed before its retention passed"; fail_dump "$t" "$name"; return; }
+  stop_pg_clean "$name" "$PGDATA_IN_VOLUME"
+
+  # Retention passed: removed, and the marker says when.
+  run_archiving_pg_fast_watcher "$name" "$vol" -e "PGDATA=$PGDATA_IN_VOLUME" \
+    -e "UPGRADE_OLD_DIR_RETENTION_SECONDS=1"
+  wait_for_pg "$name" || { ko "$t" "upgraded database did not start the second time"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "pre-upgrade data dir reclaimed" 90 \
+    || { ko "$t" "no 'pre-upgrade data dir reclaimed' line"; fail_dump "$t" "$name"; return; }
+  if docker exec "$name" test -e "$old_dir"; then
+    ko "$t" "the old data directory is still there after the reclaim"; fail_dump "$t" "$name"; return
+  fi
+  local removed_at phase
+  removed_at=$(docker exec "$name" jq -r '.oldDataDirRemovedAt // empty' "$UPGRADE_MARKER_IN_VOLUME" 2>/dev/null)
+  phase=$(docker exec "$name" jq -r '.phase' "$UPGRADE_MARKER_IN_VOLUME" 2>/dev/null)
+  case "$removed_at" in
+    20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
+    *) ko "$t" "marker's oldDataDirRemovedAt is '${removed_at}', not a UTC time"; return ;;
+  esac
+  assert_eq "$phase" "completed" "marker phase after the reclaim" || { ko "$t" ""; return; }
+  local rows
+  rows=$(docker exec "$name" psql -U postgres -At -c "SELECT count(*) FROM upgrade_canary" 2>/dev/null)
+  assert_eq "$rows" "1000" "rows in the upgraded database after the reclaim" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 t_reanchor_stale_marker_after_upgrade() {
   local name=t-upg-stalemarker-${PG_VERSION}
   local vol=${name}-vol
@@ -6829,6 +6882,7 @@ ALL_TESTS=(
   t_post_upgrade_statistics_rebuilt
   t_post_upgrade_reindex_self_heals
   t_reanchor_stale_marker_after_upgrade
+  t_post_upgrade_old_data_dir_reclaimed
   t_reanchor_backfills_missing_anchor
   t_post_upgrade_settings_restored
   t_legacy_wal_regression_state_fields_migrate

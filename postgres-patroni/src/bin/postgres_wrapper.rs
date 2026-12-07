@@ -14,8 +14,8 @@ use postgres_patroni::{
     cert_expires_within, cert_key_is_p384, ensure_image_preload_libraries,
     ensure_standalone_max_connections, initdb_started_marker, is_patroni_enabled,
     is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir, standalone_collation,
-    standalone_config_restore, standalone_pitr, standalone_post_upgrade, standalone_restore,
-    sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
+    standalone_config_restore, standalone_old_datadir, standalone_pitr, standalone_post_upgrade,
+    standalone_restore, sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
 };
 use std::env;
 use std::io::Write;
@@ -590,6 +590,14 @@ async fn main() -> Result<()> {
             .spawn()
             .context("Failed to spawn docker-entrypoint.sh")?;
         STANDALONE_CHILD.store(child.id() as i32, Ordering::Relaxed);
+
+        // The data directory a major upgrade replaced stays beside the new
+        // one for rollback; remove it once its retention has passed and the
+        // upgraded server answers. In-process, like the tasks below.
+        tokio::spawn(standalone_old_datadir::reclaim_after_upgrade(
+            pgdata.clone(),
+            volume_root(),
+        ));
 
         // A reverted HA cluster leaves the members' physical replication
         // slots behind on this (former leader's) data directory, and nothing

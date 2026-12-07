@@ -16,6 +16,7 @@ pub mod pgbackrest;
 mod ssl;
 pub mod standalone_collation;
 pub mod standalone_config_restore;
+pub mod standalone_old_datadir;
 pub mod standalone_pitr;
 pub mod standalone_post_upgrade;
 pub mod standalone_restore;
