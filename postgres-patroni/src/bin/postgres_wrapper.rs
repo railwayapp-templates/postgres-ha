@@ -801,7 +801,7 @@ fn staged_pitr_refusal(pgdata: &str) -> Option<String> {
     // own files), and standalone finishes it.
     let auto_conf =
         std::fs::read_to_string(format!("{pgdata}/postgresql.auto.conf")).unwrap_or_default();
-    if !auto_conf.contains("# managed by pgbackrest-recovery (patroni-runner)") {
+    if !auto_conf.contains(standalone_restore::HA_STAGED_RECOVERY_MARKER) {
         return None;
     }
     Some(format!(

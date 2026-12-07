@@ -5282,6 +5282,19 @@ t_recovery_conf_persists_across_restart_mid_replay() {
     return
   }
 
+  # The source carries what an HA cluster keeps in postgresql.auto.conf
+  # after it replayed to a point in time itself: patroni-runner's staged
+  # block, removed only on a later boot. A backup taken in between holds it,
+  # and a restore from that backup must not be taken for a replay staged in
+  # HA mode when it restarts before promoting (the second boot below).
+  docker exec -u postgres "$src_name" bash -c 'cat >> "$PGDATA/postgresql.auto.conf" <<EOF
+
+# managed by pgbackrest-recovery (patroni-runner)
+restore_command = '"'"'pgbackrest --config=/etc/pgbackrest/pgbackrest-recovery-source.conf --stanza=main archive-get %f %p'"'"'
+recovery_target_time = '"'"'2026-01-01 00:00:00+00'"'"'
+recovery_target_action = '"'"'promote'"'"'
+EOF'
+
   docker exec -u postgres "$src_name" bash -c '
     if [ -f /var/lib/postgresql/data/.pgbackrest_repo_path ]; then
       export PGBACKREST_REPO1_PATH="$(cat /var/lib/postgresql/data/.pgbackrest_repo_path)"
