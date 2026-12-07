@@ -1665,6 +1665,71 @@ t_archiving_boot() {
   docker volume rm "$vol" >/dev/null
 }
 
+# A cluster initialised with POSTGRES_USER=app has no `postgres` role. The
+# stanza bootstrap, the watcher's probes and pgBackRest's own connection must
+# all use the service's user and database (PGUSER / PGDATABASE), as the
+# standalone image's helpers do. Connecting as `postgres` there means the
+# stanza is never created, every archive-push fails and no backup is ever
+# taken, while the database itself looks healthy.
+t_archiving_custom_superuser() {
+  local t=t_archiving_custom_superuser
+  local name=t-arch-su-${PG_VERSION}
+  local vol=${name}-vol
+  reset_bucket
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  run_archiving_pg "$name" "$vol" \
+    -e POSTGRES_USER=app -e PGUSER=app -e POSTGRES_DB=railway -e PGDATABASE=railway
+  wait_for_pg "$name" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+
+  # wait_for_pg probes as postgres, which the server logs once it answers:
+  # count from here, so only the image's own connections are judged below.
+  local refused_before
+  refused_before=$(docker logs "$name" 2>&1 | grep -c 'role "postgres" does not exist' || true)
+
+  local su_psql=(docker exec "$name" psql -U app -d railway -At)
+  local postgres_roles
+  postgres_roles=$("${su_psql[@]}" -c "SELECT count(*) FROM pg_roles WHERE rolname = 'postgres'")
+  assert_eq "$postgres_roles" "0" "test setup: the cluster has no postgres role" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  local deadline=$(($(date +%s) + 30)) found=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if logs_have "$name" "stanza-create completed"; then found=1; break; fi
+    sleep 1
+  done
+  [ "$found" = "1" ] || { ko "$t" "stanza-create did not complete for a cluster whose superuser is not postgres"; fail_dump "$t" "$name"; return; }
+
+  wait_for_watcher_backup "$name" full 90 \
+    || { ko "$t" "the watcher took no full backup for a cluster whose superuser is not postgres"; fail_dump "$t" "$name"; return; }
+
+  "${su_psql[@]}" -c "CREATE TABLE t(id int); INSERT INTO t VALUES (1); SELECT pg_switch_wal();" >/dev/null
+  local archived=0 failed=""
+  deadline=$(($(date +%s) + 30))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    archived=$("${su_psql[@]}" -c "SELECT archived_count FROM pg_stat_archiver")
+    [ "${archived:-0}" -ge 1 ] && break
+    sleep 2
+  done
+  failed=$("${su_psql[@]}" -c "SELECT failed_count FROM pg_stat_archiver")
+  [ "${archived:-0}" -ge 1 ] || { ko "$t" "no WAL segment was archived (archived_count=$archived, failed_count=$failed)"; fail_dump "$t" "$name"; return; }
+  assert_eq "$failed" "0" "archive-push failures" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # pgBackRest's own connection (backup, stanza-create from a shell) reads
+  # the user and database from the stanza section.
+  local conf
+  conf=$(docker exec "$name" cat /etc/pgbackrest/pgbackrest.conf)
+  assert_contains "$conf" "pg1-user=app" "pgbackrest.conf names the service's user" || { ko "$t" ""; return; }
+  assert_contains "$conf" "pg1-database=railway" "pgbackrest.conf names the service's database" || { ko "$t" ""; return; }
+
+  local refused_after
+  refused_after=$(docker logs "$name" 2>&1 | grep -c 'role "postgres" does not exist' || true)
+  assert_eq "$refused_after" "$refused_before" "connections refused for the missing postgres role since boot" \
+    || { ko "$t" "the image still connects as postgres"; fail_dump "$t" "$name"; return; }
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 # A service that sets PGHOSTADDR (an app-side pattern equivalent to the
 # PGHOST=${{ Postgres.RAILWAY_PRIVATE_DOMAIN }} case above) must not break
 # stanza bootstrap: libpq honors PGHOSTADDR even over an explicit -h to the
@@ -6242,6 +6307,7 @@ ALL_TESTS=(
   t_invalid_bucket_skips_archive
   t_archiving_boot
   t_archiving_boot_survives_pghostaddr
+  t_archiving_custom_superuser
   t_alter_system_survives_restart
   t_pgaudit_preloaded_by_image
   t_postgis_create_extension

@@ -363,10 +363,29 @@ pub fn repo_settings_lines(get: impl Fn(&str) -> Option<String>) -> String {
     out
 }
 
+/// The connection settings standalone mode adds to the stanza section:
+/// pgBackRest connects as the OS user's name (`postgres`) to the `postgres`
+/// database unless told otherwise, and a cluster initialised with another
+/// `POSTGRES_USER` has no such role. The standalone image has always written
+/// both lines, from the same two variables.
+pub fn stanza_connection_lines(get: impl Fn(&str) -> Option<String>) -> String {
+    let value = |var: &str| common::config::non_empty_or(get(var), "postgres");
+    format!(
+        "pg1-user={}\npg1-database={}\n",
+        value("PGUSER"),
+        value("PGDATABASE")
+    )
+}
+
 fn add_repo_settings(conf_path: &str) -> std::io::Result<()> {
     let conf = std::fs::read_to_string(conf_path)?;
     let lines = repo_settings_lines(|var| env::var(var).ok());
-    let updated = conf.replacen("repo1-type=s3\n", &format!("repo1-type=s3\n{lines}"), 1);
+    let mut updated = conf.replacen("repo1-type=s3\n", &format!("repo1-type=s3\n{lines}"), 1);
+    // `[main]` is the file's last section, so these land in it.
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&stanza_connection_lines(|var| env::var(var).ok()));
     write_for_postgres(conf_path, &updated, 0o640)
 }
 
@@ -726,6 +745,31 @@ pub async fn run_sidecar(pgdata: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stanza_connects_as_the_service_user_and_database() {
+        let env = |var: &str| match var {
+            "PGUSER" => Some("app".to_string()),
+            "PGDATABASE" => Some("railway".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            stanza_connection_lines(env),
+            "pg1-user=app\npg1-database=railway\n"
+        );
+    }
+
+    #[test]
+    fn the_stanza_defaults_to_postgres_when_unset_or_empty() {
+        assert_eq!(
+            stanza_connection_lines(|_| None),
+            "pg1-user=postgres\npg1-database=postgres\n"
+        );
+        assert_eq!(
+            stanza_connection_lines(|_| Some(String::new())),
+            "pg1-user=postgres\npg1-database=postgres\n"
+        );
+    }
 
     #[test]
     fn archive_conf_switches_archiving_on_through_the_shared_wrapper() {

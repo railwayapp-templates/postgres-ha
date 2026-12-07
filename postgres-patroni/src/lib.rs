@@ -44,6 +44,25 @@ pub fn is_patroni_enabled() -> bool {
     bool::env_parse("PATRONI_ENABLED", false)
 }
 
+/// The superuser this image's own tooling connects as over the local socket.
+///
+/// A Patroni cluster always has `postgres`: post-bootstrap creates it whatever
+/// the service's own user is. A standalone cluster has only the role initdb
+/// was given, which the service exposes as `PGUSER`; a cluster initialised
+/// with `POSTGRES_USER=app` has no `postgres` role at all, so the stanza
+/// bootstrap and the backup watcher connect as `PGUSER`, as the standalone
+/// image's helpers do.
+pub fn local_superuser() -> String {
+    local_superuser_for(is_patroni_enabled(), std::env::var("PGUSER").ok())
+}
+
+fn local_superuser_for(patroni_enabled: bool, pguser: Option<String>) -> String {
+    if patroni_enabled {
+        return "postgres".to_string();
+    }
+    common::config::non_empty_or(pguser, "postgres")
+}
+
 /// Run a command with sudo
 pub async fn sudo_command(args: &[&str]) -> Result<()> {
     let status = Command::new("sudo")
@@ -160,6 +179,27 @@ pub fn ensure_image_preload_libraries(pgdata: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod local_superuser_tests {
+    use super::local_superuser_for;
+
+    #[test]
+    fn standalone_connects_as_the_service_user() {
+        assert_eq!(local_superuser_for(false, Some("app".into())), "app");
+    }
+
+    #[test]
+    fn standalone_without_a_user_is_postgres() {
+        assert_eq!(local_superuser_for(false, None), "postgres");
+        assert_eq!(local_superuser_for(false, Some(String::new())), "postgres");
+    }
+
+    #[test]
+    fn a_patroni_cluster_always_has_postgres() {
+        assert_eq!(local_superuser_for(true, Some("app".into())), "postgres");
+    }
 }
 
 #[cfg(test)]

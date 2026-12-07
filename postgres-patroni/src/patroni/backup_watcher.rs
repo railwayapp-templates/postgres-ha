@@ -311,7 +311,7 @@ async fn spread_checkpoint_wait_seconds() -> Result<u64> {
     let out = Command::new("psql")
         .args([
             "-U",
-            "postgres",
+            crate::local_superuser().as_str(),
             "-h",
             "/var/run/postgresql",
             "-tAXq",
@@ -663,7 +663,15 @@ fn sync_repo_path_from_marker(data_dir: &str) {
 
 async fn pg_isready() -> bool {
     let res = Command::new("pg_isready")
-        .args(["-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-q"])
+        .args([
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+            "-U",
+            crate::local_superuser().as_str(),
+            "-q",
+        ])
         .env_remove("PGHOST")
         .env_remove("PGPORT")
         .status()
@@ -683,7 +691,7 @@ async fn pg_is_in_recovery() -> Result<bool> {
     let out = Command::new("psql")
         .args([
             "-U",
-            "postgres",
+            crate::local_superuser().as_str(),
             "-h",
             "/var/run/postgresql",
             "-tAXq",
@@ -714,7 +722,7 @@ async fn refresh_archiver_stats() -> Result<ArchiverStats> {
     let out = Command::new("psql")
         .args([
             "-U",
-            "postgres",
+            crate::local_superuser().as_str(),
             "-h",
             "/var/run/postgresql",
             "-tAXq",
@@ -794,7 +802,7 @@ async fn emit_wal_heartbeat() {
     let _ = Command::new("psql")
         .args([
             "-U",
-            "postgres",
+            crate::local_superuser().as_str(),
             "-h",
             "/var/run/postgresql",
             "-tAXq",
@@ -3376,7 +3384,7 @@ async fn emit_pitr_anchor() {
     let res = Command::new("psql")
         .args([
             "-U",
-            "postgres",
+            crate::local_superuser().as_str(),
             "-h",
             "/var/run/postgresql",
             "-tAXq",

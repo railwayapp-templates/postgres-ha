@@ -558,7 +558,15 @@ pub fn spawn_bootstrap_stanza_create() {
                 return;
             }
             let probe = tokio::process::Command::new("pg_isready")
-                .args(["-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-q"])
+                .args([
+                    "-h",
+                    "127.0.0.1",
+                    "-p",
+                    "5432",
+                    "-U",
+                    crate::local_superuser().as_str(),
+                    "-q",
+                ])
                 .status()
                 .await;
             if matches!(probe, Ok(s) if s.success()) {
@@ -618,7 +626,7 @@ pub fn spawn_bootstrap_stanza_create() {
             let out = tokio::process::Command::new("psql")
                 .args([
                     "-U",
-                    "postgres",
+                    crate::local_superuser().as_str(),
                     "-h",
                     "/var/run/postgresql",
                     "-tAXq",
@@ -695,7 +703,7 @@ pub fn spawn_bootstrap_stanza_create() {
             let recovery_check = tokio::process::Command::new("psql")
                 .args([
                     "-U",
-                    "postgres",
+                    crate::local_superuser().as_str(),
                     "-h",
                     "/var/run/postgresql",
                     "-tAXq",
