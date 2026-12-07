@@ -13,8 +13,8 @@ use postgres_patroni::pgbackrest::read_wal_level;
 use postgres_patroni::{
     cert_expires_within, cert_key_is_p384, ensure_image_preload_libraries, initdb_started_marker,
     is_patroni_enabled, is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir,
-    standalone_collation, standalone_pitr, standalone_restore, sudo_command, volume_lock,
-    volume_root, EXPECTED_VOLUME_MOUNT_PATH,
+    standalone_collation, standalone_pitr, standalone_post_upgrade, standalone_restore,
+    sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
 };
 use std::env;
 use std::io::Write;
@@ -569,6 +569,10 @@ async fn main() -> Result<()> {
                 telemetry.clone(),
             ));
         }
+
+        // After a major upgrade the planner statistics start empty: rebuild
+        // them in stages once the server answers. In-process, as above.
+        tokio::spawn(standalone_post_upgrade::analyze_after_upgrade(volume_root()));
 
         // Collation-version repair: rebuild indexes whose collation library
         // changed under this volume, then refresh the recorded versions.

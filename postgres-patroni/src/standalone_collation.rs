@@ -20,7 +20,8 @@
 //! reaps every child with waitpid(-1), so a psql child's exit status would
 //! be stolen.
 
-use crate::major_upgrade;
+use crate::major_upgrade::marker_flag;
+use crate::standalone_post_upgrade;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio_postgres::{Client, NoTls};
@@ -29,7 +30,7 @@ use tracing::info;
 const PREFIX: &str = "collation-refresh";
 const SOCKET_DIR: &str = "/var/run/postgresql";
 
-async fn connect(db: &str) -> anyhow::Result<Client> {
+pub(crate) async fn connect(db: &str) -> anyhow::Result<Client> {
     let user = std::env::var("POSTGRES_USER").unwrap_or_else(|_| "postgres".to_string());
     let password = std::env::var("POSTGRES_PASSWORD")
         .or_else(|_| std::env::var("PGPASSWORD"))
@@ -50,15 +51,6 @@ async fn connect(db: &str) -> anyhow::Result<Client> {
         let _ = connection.await;
     });
     Ok(client)
-}
-
-/// The upgrade marker's boolean `field`, false when absent or unreadable.
-fn marker_flag(volume_root: &str, field: &str) -> bool {
-    std::fs::read_to_string(major_upgrade::marker_path(volume_root))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get(field).and_then(serde_json::Value::as_bool))
-        .unwrap_or(false)
 }
 
 /// The query listing a database's indexes that depend on a suspect
@@ -160,7 +152,7 @@ const REFRESH_NAMED_SQL: &str = "DO $$
 const REFRESH_DEFAULT_SQL: &str =
     "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I REFRESH COLLATION VERSION', current_database()); END $$";
 
-async fn databases() -> anyhow::Result<Vec<String>> {
+pub(crate) async fn databases() -> anyhow::Result<Vec<String>> {
     let client = connect("postgres").await?;
     Ok(client
         .query(
@@ -311,7 +303,7 @@ async fn wait_for_staged_analyze(prefix: &str, volume_root: &str) {
         .unwrap_or(14400);
     let deadline = Instant::now() + Duration::from_secs(secs);
     info!("{prefix}: reindex waits for the staged statistics rebuild to finish");
-    while marker_flag(volume_root, "needsAnalyze") {
+    while !standalone_post_upgrade::analyze_ended() && marker_flag(volume_root, "needsAnalyze") {
         if Instant::now() >= deadline {
             info!(
                 "{prefix}: staged statistics rebuild still running after {secs}s; reindex proceeds"
