@@ -5562,6 +5562,191 @@ _boot_adopting_node() {
     "$IMAGE" >/dev/null
 }
 
+# A leader whose catalogs record another collation library version than the
+# one the image runs rebuilds the dependent indexes first and refreshes the
+# recorded versions only afterwards. Refreshing alone silences PostgreSQL's
+# warning and keeps indexes that are ordered for the old library (2026-08-29).
+# The old version is forged in the catalog. The leader has two moments to act
+# and each gets an act: its own boot (the same node leads again, which is
+# what a converted standalone volume and a one-member restart do), and a
+# promotion. Replicas rebuild nothing: they get the new indexes through WAL.
+t_ha_collation_drift_reindexes_before_refresh() {
+  local t=t_ha_collation_drift_reindexes_before_refresh
+  local scope=t-colldrift-${PG_VERSION}
+  local etcd_hosts n1 n2 n3 n leader
+  etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+  leader=$(wait_for_leader "$scope" 240) || {
+    ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+  }
+  wait_for_replication "$scope" 2 240 || {
+    ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  }
+
+  # users_email_key: text on the default collation, must be rebuilt.
+  # users_pkey (uuid) and users_tag_idx (COLLATE "C") do not depend on the
+  # library and must be left alone.
+  if ! psql_leader "$leader" -v ON_ERROR_STOP=1 -q -c "
+      CREATE TABLE users(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), email text NOT NULL UNIQUE, tag text COLLATE \"C\");
+      CREATE INDEX users_tag_idx ON users(tag);
+      INSERT INTO users(email, tag) SELECT 'u'||g||'@example.com', 't'||g FROM generate_series(1, 2000) g;" >/dev/null 2>&1; then
+    ko "$t" "fixture creation failed"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+  local filenodes_sql="SELECT pg_relation_filenode('users_email_key') || ' ' || pg_relation_filenode('users_pkey') || ' ' || pg_relation_filenode('users_tag_idx')"
+  local stale_sql="SELECT count(*) FROM pg_database WHERE datallowconn AND datcollversion IS DISTINCT FROM pg_database_collation_actual_version(oid)"
+  local forge_sql="SET allow_system_table_mods = on; UPDATE pg_database SET datcollversion = '0.fake' WHERE datname = current_database();"
+  local reindexing='collation-refresh: reindexing postgres\.public\.users_email_key '
+  local email_before pkey_before tag_before email_after pkey_after tag_after
+  local act deadline stale logs last_reindex first_refresh passes others c1 c2 c3
+
+  for act in boot promotion; do
+    read -r email_before pkey_before tag_before < <(psql_leader "$leader" -At -c "$filenodes_sql" 2>/dev/null)
+    if [ -z "$email_before" ] || [ -z "$tag_before" ]; then
+      ko "$t" "could not read the index filenodes ($act)"; teardown_scope "$scope"; return
+    fi
+    c1=$(docker logs "$n1" 2>&1 | grep -cE -- "$reindexing")
+    c2=$(docker logs "$n2" 2>&1 | grep -cE -- "$reindexing")
+    c3=$(docker logs "$n3" 2>&1 | grep -cE -- "$reindexing")
+    if ! psql_leader "$leader" -v ON_ERROR_STOP=1 -q -c "$forge_sql" >/dev/null 2>&1 \
+       || [ "$(psql_leader "$leader" -At -c "$stale_sql" 2>/dev/null)" != "1" ]; then
+      ko "$t" "could not forge the recorded collation version ($act)"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+    fi
+
+    others=()
+    for n in "$n1" "$n2" "$n3"; do [ "$n" = "$leader" ] || others+=("$n"); done
+    if [ "$act" = "boot" ]; then
+      # With both standbys down, the restarted node is the only candidate
+      # and leads again: no promotion callback, only its own boot.
+      docker stop "${others[@]}" >/dev/null 2>&1
+      docker restart "$leader" >/dev/null 2>&1
+    else
+      # A standby is promoted and its callback has to do the work.
+      docker stop "$leader" >/dev/null 2>&1
+      leader=$(wait_for_new_leader "$leader" 180 "${others[@]}") || {
+        ko "$t" "no standby was promoted"; fail_dump "$t" "${others[@]}"; teardown_scope "$scope"; return
+      }
+    fi
+    case "$leader" in "$n1") passes=$c1 ;; "$n2") passes=$c2 ;; *) passes=$c3 ;; esac
+
+    deadline=$(($(date +%s) + 420)); stale=""
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      stale=$(psql_leader "$leader" -At -c "SELECT CASE WHEN pg_is_in_recovery() THEN -1 ELSE ($stale_sql) END" 2>/dev/null)
+      [ "$stale" = "0" ] && break
+      sleep 3
+    done
+    if [ "$stale" != "0" ]; then
+      ko "$t" "the recorded collation version is still stale on $leader ($act; stale databases: '${stale}')"
+      fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+    fi
+
+    # The point of the test: the version was not refreshed over an index
+    # that was never rebuilt.
+    read -r email_after pkey_after tag_after < <(psql_leader "$leader" -At -c "$filenodes_sql" 2>/dev/null)
+    if [ -z "$email_after" ] || [ "$email_after" = "$email_before" ]; then
+      ko "$t" "the collation version was refreshed but users_email_key was not rebuilt ($act; filenode ${email_before} -> ${email_after:-?})"
+      fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+    fi
+    if [ "$pkey_after" != "$pkey_before" ] || [ "$tag_after" != "$tag_before" ]; then
+      ko "$t" "an index that does not depend on the library was rebuilt ($act; users_pkey ${pkey_before} -> ${pkey_after}, users_tag_idx ${tag_before} -> ${tag_after})"
+      fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+    fi
+    # The leader logged one more rebuild, and the rebuild before the refresh.
+    logs="$(docker logs "$leader" 2>&1)"
+    if [ "$(grep -cE -- "$reindexing" <<<"$logs")" != "$((passes + 1))" ]; then
+      ko "$t" "expected one rebuild of users_email_key on $leader ($act), log has $(grep -cE -- "$reindexing" <<<"$logs") after ${passes} before"
+      fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+    fi
+    last_reindex=$(grep -n 'collation-refresh: reindexing ' <<<"$logs" | tail -1 | cut -d: -f1)
+    first_refresh=$(grep -n 'collation-refresh: rebuilt .*collation version stamps refreshed' <<<"$logs" | tail -1 | cut -d: -f1)
+    if [ -z "$last_reindex" ] || [ -z "$first_refresh" ] || [ "$last_reindex" -ge "$first_refresh" ]; then
+      ko "$t" "the refresh (log line ${first_refresh:-?}) did not come after the last rebuild (log line ${last_reindex:-?}) ($act)"
+      fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+    fi
+
+    # Everyone back: the standbys get the refreshed version and the rebuilt
+    # index through WAL, and rebuild nothing themselves.
+    docker start "$n1" "$n2" "$n3" >/dev/null 2>&1
+    wait_for_replication "$scope" 2 300 || {
+      ko "$t" "replicas did not stream again ($act)"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+    }
+    leader=$(wait_for_leader "$scope" 60) || { ko "$t" "no leader ($act)"; teardown_scope "$scope"; return; }
+  done
+
+  local replica="" found
+  for n in "$n1" "$n2" "$n3"; do
+    [ "$n" = "$leader" ] && continue
+    replica="$n"; break
+  done
+  wait_for_pg_accepting "$replica" 120 || true
+  deadline=$(($(date +%s) + 120)); stale=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    stale=$(psql_leader "$replica" -At -c "$stale_sql" 2>/dev/null)
+    [ "$stale" = "0" ] && break
+    sleep 3
+  done
+  if [ "$stale" != "0" ]; then
+    ko "$t" "replica $replica did not receive the refreshed version (stale databases: '${stale}')"
+    fail_dump "$t" "$replica"; teardown_scope "$scope"; return
+  fi
+  for n in "$leader" "$replica"; do
+    found=$(psql_leader "$n" -At -c "SET enable_seqscan = off; SELECT count(*) FROM users WHERE email = 'u1500@example.com'" 2>/dev/null | tail -1)
+    if [ "$found" != "1" ]; then
+      ko "$t" "index lookup on $n found '${found}' rows for a key that is there"
+      fail_dump "$t" "$n"; teardown_scope "$scope"; return
+    fi
+  done
+  if [ "$(psql_leader "$leader" -At -c "SELECT count(*) FROM pg_index WHERE NOT indisvalid" 2>/dev/null)" != "0" ]; then
+    ko "$t" "an invalid index was left behind"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+  # Two acts, two rebuilds in the whole cluster: no standby rebuilt, and no
+  # pass ran twice.
+  local rebuilds=0
+  for n in "$n1" "$n2" "$n3"; do
+    rebuilds=$((rebuilds + $(docker logs "$n" 2>&1 | grep -cE -- "$reindexing")))
+  done
+  if [ "$rebuilds" != "2" ]; then
+    ko "$t" "expected two rebuilds of users_email_key across the cluster, found ${rebuilds}"
+    fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+  fi
+
+  # Nothing is stale any more: the pass that follows another restart
+  # rebuilds nothing.
+  local quiet='collation-refresh: collation versions current in every database; nothing to do'
+  local quiet_before=0 quiet_after=0
+  for n in "$n1" "$n2" "$n3"; do
+    quiet_before=$((quiet_before + $(docker logs "$n" 2>&1 | grep -c -- "$quiet")))
+  done
+  read -r email_before pkey_before tag_before < <(psql_leader "$leader" -At -c "$filenodes_sql" 2>/dev/null)
+  docker restart "$leader" >/dev/null 2>&1
+  deadline=$(($(date +%s) + 300))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    quiet_after=0
+    for n in "$n1" "$n2" "$n3"; do
+      quiet_after=$((quiet_after + $(docker logs "$n" 2>&1 | grep -c -- "$quiet")))
+    done
+    [ "$quiet_after" -gt "$quiet_before" ] && break
+    sleep 3
+  done
+  if [ "$quiet_after" -le "$quiet_before" ]; then
+    ko "$t" "no node reported current collation versions after the last restart"
+    fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+  fi
+  rebuilds=0
+  for n in "$n1" "$n2" "$n3"; do
+    rebuilds=$((rebuilds + $(docker logs "$n" 2>&1 | grep -cE -- "$reindexing")))
+  done
+  leader=$(wait_for_leader "$scope" 120) || { ko "$t" "no leader after the last restart"; teardown_scope "$scope"; return; }
+  read -r email_after pkey_after tag_after < <(psql_leader "$leader" -At -c "$filenodes_sql" 2>/dev/null)
+  if [ "$rebuilds" != "2" ] || [ "$email_after" != "$email_before" ]; then
+    ko "$t" "a restart with nothing stale rebuilt an index again (rebuilds logged: ${rebuilds}, users_email_key ${email_before} -> ${email_after:-?})"
+    fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+  fi
+
+  ok "$t"
+  note "rebuilt before the refresh at the leader's own boot and again on a promotion; standbys converged through WAL; a restart with nothing stale rebuilt nothing"
+  teardown_scope "$scope"
+}
+
 # Converting a standalone DB that runs logical replication (e.g. Fivetran)
 # must NOT downgrade wal_level to replica — that disables logical decoding and
 # breaks the existing slots. The HA image detects the adopted cluster's
@@ -8605,6 +8790,9 @@ ALL_TESTS=(
   t_ha_failover_diff_chain_restore
   # audit follow-up (M4 + L7 — see plan ok-fix-all-of-cheerful-wolf.md)
   t_ha_invalid_bucket_validator
+  # a leader with a stale recorded collation version rebuilds the dependent
+  # indexes before it refreshes the version
+  t_ha_collation_drift_reindexes_before_refresh
   # standalone→HA conversion: wal_level preservation (logical replication)
   t_ha_adopt_preserves_logical
   t_ha_adopt_default_replica

@@ -1,5 +1,6 @@
-//! Collation-version repair for the image's STANDALONE mode, as the
-//! standalone Postgres image does it.
+//! Collation-version repair, as the standalone Postgres image does it. The
+//! standalone server runs it on every boot; a Patroni leader runs the same
+//! check and rebuild through `bootstrap::refresh_collation_versions`.
 //!
 //! A text index is ordered by the collation library (glibc, ICU) that built
 //! it. When the library under a live volume changes (an image rebuild on a
@@ -30,21 +31,41 @@ use tracing::info;
 const PREFIX: &str = "collation-refresh";
 const SOCKET_DIR: &str = "/var/run/postgresql";
 
+/// The superuser the repair connects as, over the local socket.
+pub struct Login {
+    pub user: String,
+    /// Empty when the socket asks for none.
+    pub password: String,
+}
+
+impl Login {
+    /// The standalone server's superuser, from the service's variables.
+    fn from_env() -> Self {
+        Login {
+            user: std::env::var("POSTGRES_USER").unwrap_or_else(|_| "postgres".to_string()),
+            password: std::env::var("POSTGRES_PASSWORD")
+                .or_else(|_| std::env::var("PGPASSWORD"))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Connect as the standalone server's superuser.
 pub(crate) async fn connect(db: &str) -> anyhow::Result<Client> {
-    let user = std::env::var("POSTGRES_USER").unwrap_or_else(|_| "postgres".to_string());
-    let password = std::env::var("POSTGRES_PASSWORD")
-        .or_else(|_| std::env::var("PGPASSWORD"))
-        .unwrap_or_default();
+    connect_as(&Login::from_env(), db).await
+}
+
+pub(crate) async fn connect_as(login: &Login, db: &str) -> anyhow::Result<Client> {
     let mut config = tokio_postgres::Config::new();
     config
         .host(SOCKET_DIR)
         .port(5432)
-        .user(&user)
+        .user(&login.user)
         .dbname(db)
         .application_name("postgres-wrapper collation-refresh")
         .connect_timeout(Duration::from_secs(5));
-    if !password.is_empty() {
-        config.password(&password);
+    if !login.password.is_empty() {
+        config.password(&login.password);
     }
     let (client, connection) = config.connect(NoTls).await?;
     tokio::spawn(async move {
@@ -152,8 +173,13 @@ const REFRESH_NAMED_SQL: &str = "DO $$
 const REFRESH_DEFAULT_SQL: &str =
     "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I REFRESH COLLATION VERSION', current_database()); END $$";
 
+/// The connectable databases, as the standalone server's superuser.
 pub(crate) async fn databases() -> anyhow::Result<Vec<String>> {
-    let client = connect("postgres").await?;
+    databases_as(&Login::from_env()).await
+}
+
+async fn databases_as(login: &Login) -> anyhow::Result<Vec<String>> {
+    let client = connect_as(login, "postgres").await?;
     Ok(client
         .query(
             "SELECT datname FROM pg_database WHERE datallowconn ORDER BY datname",
@@ -175,6 +201,7 @@ pub struct Rebuild {
 /// database, and refresh a database's recorded versions only when all of
 /// its rebuilds succeeded. `Err` only when the databases cannot be listed.
 pub async fn reindex_stale_collation_indexes(
+    login: &Login,
     prefix: &str,
     baseline_unknown: bool,
     trust_predefined: bool,
@@ -184,8 +211,8 @@ pub async fn reindex_stale_collation_indexes(
         reindexed: 0,
         failed_dbs: 0,
     };
-    for db in databases().await? {
-        let Ok(client) = connect(&db).await else {
+    for db in databases_as(login).await? {
+        let Ok(client) = connect_as(login, &db).await else {
             info!("{prefix}: {db}: collation staleness check failed; will retry on next boot");
             out.failed_dbs += 1;
             continue;
@@ -274,9 +301,9 @@ pub async fn reindex_stale_collation_indexes(
     Ok(out)
 }
 
-async fn wait_ready(deadline: Instant) -> bool {
+async fn wait_ready(login: &Login, deadline: Instant) -> bool {
     loop {
-        if let Ok(client) = connect("postgres").await {
+        if let Ok(client) = connect_as(login, "postgres").await {
             if let Ok(row) = client.query_one("SELECT pg_is_in_recovery()", &[]).await {
                 if !row.get::<_, bool>(0) {
                     return true;
@@ -325,7 +352,8 @@ pub async fn refresh_after_boot(pgdata: String, volume_root: String) {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(86400);
-    if !wait_ready(Instant::now() + Duration::from_secs(wait)).await {
+    let login = Login::from_env();
+    if !wait_ready(&login, Instant::now() + Duration::from_secs(wait)).await {
         return;
     }
     let pg_major: u32 = std::fs::read_to_string(Path::new(&pgdata).join("PG_VERSION"))
@@ -335,13 +363,26 @@ pub async fn refresh_after_boot(pgdata: String, volume_root: String) {
     if pg_major < 13 {
         return;
     }
-    let Ok(dbs) = databases().await else {
+    repair_stale_collations(&login, pg_major, Some(&volume_root)).await;
+}
+
+/// Compare every database's recorded collation versions with the library's
+/// and, when any differ, rebuild the dependent indexes and only then refresh
+/// the versions. The server must accept writes. `staged_analyze_root` is the
+/// volume whose post-upgrade statistics rebuild the reindex waits for; a
+/// Patroni member has none.
+pub async fn repair_stale_collations(
+    login: &Login,
+    pg_major: u32,
+    staged_analyze_root: Option<&str>,
+) {
+    let Ok(dbs) = databases_as(login).await else {
         info!("{PREFIX}: could not list databases; will retry on next boot");
         return;
     };
     let mut stale_dbs = 0;
     for db in dbs {
-        let Ok(client) = connect(&db).await else {
+        let Ok(client) = connect_as(login, &db).await else {
             info!("{PREFIX}: {db}: could not read the default collation version; will retry on next boot");
             stale_dbs += 1;
             continue;
@@ -396,8 +437,10 @@ pub async fn refresh_after_boot(pgdata: String, volume_root: String) {
         return;
     }
     info!("{PREFIX}: the collation library changed under this volume (glibc/ICU differs from the one that built the indexes); rebuilding every index that depends on a changed collation BEFORE refreshing version stamps — PostgreSQL keeps warning until that completes, on purpose");
-    wait_for_staged_analyze(PREFIX, &volume_root).await;
-    match reindex_stale_collation_indexes(PREFIX, false, true, pg_major).await {
+    if let Some(volume_root) = staged_analyze_root {
+        wait_for_staged_analyze(PREFIX, volume_root).await;
+    }
+    match reindex_stale_collation_indexes(login, PREFIX, false, true, pg_major).await {
         Err(_) => info!("{PREFIX}: could not list databases for the rebuild; version stamps left untouched; will retry on next boot"),
         Ok(r) if r.failed_dbs > 0 => info!(
             "{PREFIX}: WARNING: {} database(s) still have collation-dependent indexes that could not be rebuilt ({} rebuilt so far); their version stamps were NOT refreshed and PostgreSQL keeps warning on connect — retried on next boot; REINDEX DATABASE by hand heals sooner",
