@@ -4625,6 +4625,89 @@ t_reanchor_stale_marker_after_upgrade() {
 # evidence of a changed cluster, and treating it as one would move every
 # existing PITR-enabled service to a fresh prefix on its next redeploy,
 # orphaning its whole restore history.
+t_post_upgrade_settings_restored() {
+  # The upgrade job does not carry postgresql.auto.conf into the new
+  # cluster; it stashes the file and sets needsConfigReview. The first boot
+  # of the new major re-applies the stash one setting at a time: the user's
+  # tuning comes back, a setting the image manages is never re-applied, a
+  # setting the new major removed fails only its own statement, and the
+  # next boot is clean.
+  local t=t_post_upgrade_settings_restored
+  local name=t-upg-settings-${PG_VERSION}
+  local vol=${name}-vol
+  if ! ensure_upgrade_images; then
+    ko "$t" "could not build the upgrade-pair images"
+    return
+  fi
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker run -d --name "$name" --label postgres-ha-standalone-e2e=1 --network "$NET" \
+    -e POSTGRES_PASSWORD=test -e "PGDATA=$PGDATA_IN_VOLUME" \
+    -v "$vol:/var/lib/postgresql/data" "$UPG_FROM_IMAGE" >/dev/null
+  wait_for_log_line "$name" "init process complete" 120 \
+    || { ko "$t" "source major (${UPG_FROM_VERSION}) initdb did not complete"; fail_dump "$t" "$name"; return; }
+  wait_for_pg "$name" || { ko "$t" "source major (${UPG_FROM_VERSION}) did not start"; fail_dump "$t" "$name"; return; }
+  local removed_guc=0
+  [ "$UPG_FROM_VERSION" -le 16 ] && [ "$PG_VERSION" -ge 17 ] && removed_guc=1
+  cd_psql_must "$name" "ALTER SYSTEM SET work_mem = '7654kB'" \
+    && cd_psql_must "$name" "ALTER SYSTEM SET archive_command = 'should-never-carry'" \
+    && cd_psql_must "$name" "ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'" \
+    || { ko "$t" "could not set the source's settings"; fail_dump "$t" "$name"; return; }
+  if [ "$removed_guc" = "1" ]; then
+    # Removed in 17: the statement the new major rejects.
+    cd_psql_must "$name" "ALTER SYSTEM SET old_snapshot_threshold = '10min'" \
+      || { ko "$t" "could not set old_snapshot_threshold on the source"; fail_dump "$t" "$name"; return; }
+  fi
+  stop_pg_clean "$name" "$PGDATA_IN_VOLUME"
+
+  run_upgrade_job "$vol" upgrade
+  if [ "$JOB_RC" != "0" ]; then
+    ko "$t" "upgrade job failed (rc=${JOB_RC})"
+    echo "$JOB_OUT" | tail -20
+    return
+  fi
+  local flag_cmd="jq -r '.needsConfigReview' $UPGRADE_MARKER_IN_VOLUME"
+  assert_eq "$(in_stopped_volume "$vol" "$flag_cmd" 2>/dev/null)" "true" "test setup: the upgrade job left needsConfigReview set" || { ko "$t" ""; return; }
+
+  docker run -d --name "$name" --label postgres-ha-standalone-e2e=1 --network "$NET" \
+    -e POSTGRES_PASSWORD=test -e "PGDATA=$PGDATA_IN_VOLUME" \
+    -v "$vol:/var/lib/postgresql/data" "$IMAGE" >/dev/null
+  wait_for_pg "$name" || { ko "$t" "upgraded database (${PG_VERSION}) did not start"; fail_dump "$t" "$name"; return; }
+  local deadline=$(($(date +%s) + 120)) flag=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    flag=$(docker exec "$name" sh -c "$flag_cmd" 2>/dev/null)
+    [ "$flag" = "false" ] && break
+    sleep 3
+  done
+  assert_eq "$flag" "false" "needsConfigReview after the first boot of the new major" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  assert_eq "$(cd_psql_in "$name" 'SHOW work_mem')" "7654kB" "the user's work_mem after the upgrade" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  local logs
+  logs=$(docker logs "$name" 2>&1)
+  assert_contains "$logs" "archive_command: image-managed" "archive_command is never re-applied" || { ko "$t" ""; return; }
+  assert_contains "$logs" "shared_preload_libraries: image-managed" "a preload list is never re-applied" || { ko "$t" ""; return; }
+  if [ "$removed_guc" = "1" ]; then
+    assert_contains "$logs" "old_snapshot_threshold: not re-applied" "a removed setting fails only its own statement" || { ko "$t" ""; return; }
+    assert_contains "$logs" "1 rejected by the new major" "the tally counts the rejected setting" || { ko "$t" ""; return; }
+  fi
+  local auto
+  auto=$(docker exec "$name" cat "$PGDATA_IN_VOLUME/postgresql.auto.conf")
+  if grep -q "should-never-carry" <<<"$auto"; then
+    ko "$t" "the stashed archive_command reached the new postgresql.auto.conf"; return
+  fi
+
+  # What was re-applied must not refuse the next boot.
+  docker restart "$name" >/dev/null
+  wait_for_pg "$name" || { ko "$t" "restart after the restore"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(cd_psql_in "$name" 'SHOW work_mem')" "7654kB" "work_mem after a restart" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  local restores
+  restores=$(docker logs "$name" 2>&1 | grep -c "re-applying ALTER SYSTEM settings" || true)
+  assert_eq "$restores" "1" "restore runs across two boots" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 t_reanchor_backfills_missing_anchor() {
   local name=t-anchor-backfill-${PG_VERSION}
   local vol=${name}-vol
@@ -6513,6 +6596,7 @@ ALL_TESTS=(
   t_post_upgrade_statistics_rebuilt
   t_reanchor_stale_marker_after_upgrade
   t_reanchor_backfills_missing_anchor
+  t_post_upgrade_settings_restored
   t_legacy_wal_regression_state_fields_migrate
   t_restore_change_target_after_promote_noop
   t_restore_then_wipe_volume_redoes_restore
