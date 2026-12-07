@@ -6297,15 +6297,6 @@ ALL_TESTS=(
 # Tests standalone mode still fails, with what is missing. One line per
 # test: closing a gap means making it pass and deleting its line.
 PENDING_TESTS=(
-  # Collation: no detect, reindex and refresh at boot.
-  t_collation_drift_reindexes_before_refresh
-  t_collation_drift_failed_reindex_keeps_stamps_stale
-  # Preload libraries: no postgresql.conf repair report.
-  t_pgaudit_preloaded_by_image
-  # Major upgrade: no archive re-anchor to the new cluster's repo path, no anchor backfill.
-  t_upgrade_archive_reanchors_to_new_cluster_path
-  t_reanchor_stale_marker_after_upgrade
-  t_reanchor_backfills_missing_anchor
 )
 
 # Every pending name must be a real test, so a rename cannot hide one.

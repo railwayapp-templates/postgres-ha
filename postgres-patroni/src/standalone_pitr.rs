@@ -370,6 +370,180 @@ fn add_repo_settings(conf_path: &str) -> std::io::Result<()> {
     write_for_postgres(conf_path, &updated, 0o640)
 }
 
+/// The repo path's anchor, next to the marker: the identity
+/// (`sysid=`, `pg_version=`) of the cluster the marker's path was derived
+/// for. The marker is a bare path that wins over derivation on every boot,
+/// so it cannot tell when the cluster under it was REPLACED (pg_upgrade
+/// initdb's a new cluster: new system identifier, new PG_VERSION); without
+/// this, archiving kept pushing into the previous cluster's repository and
+/// failed against its archive.info forever. Holds no path on purpose: the
+/// marker is the only authority on the active path.
+const REPO_ANCHOR: &str = ".pgbackrest_repo_anchor";
+
+/// `(sysid, pg_version)` of the cluster on disk.
+fn live_identity(pgdata: &str) -> Option<(String, String)> {
+    let sysid = crate::pgbackrest::read_postgres_sysid(pgdata)?;
+    let major = std::fs::read_to_string(format!("{pgdata}/PG_VERSION"))
+        .ok()?
+        .trim()
+        .to_string();
+    (!sysid.is_empty() && !major.is_empty()).then_some((sysid, major))
+}
+
+/// `(sysid, pg_version)` the anchor records, when it records both.
+pub fn read_anchor(pgdata: &str) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(format!("{pgdata}/{REPO_ANCHOR}")).ok()?;
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}=")))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    Some((field("sysid")?, field("pg_version")?))
+}
+
+fn write_anchor(pgdata: &str, sysid: &str, major: &str) -> std::io::Result<()> {
+    write_for_postgres(
+        &format!("{pgdata}/{REPO_ANCHOR}"),
+        &format!("sysid={sysid}\npg_version={major}\n"),
+        0o640,
+    )
+}
+
+/// Point archiving at the re-identified cluster's own path: a migration
+/// gate in the watcher's state (so a crash half-way is finished by the
+/// watcher), the marker, the conf's repo1-path; then the async spool's
+/// status files and the gap marker of the old path go, and the gate is
+/// cleared.
+fn reanchor_repo_path(pgdata: &str, current: &str, new: &str) -> std::io::Result<()> {
+    let state = format!("{pgdata}/.pgbackrest_backup_state");
+    if current != new {
+        write_for_postgres(
+            &state,
+            &format!("archive_migration_pending_new_path={new}\n"),
+            0o640,
+        )?;
+        crate::pgbackrest::write_pgbackrest_repo_path_marker(
+            &format!("{pgdata}/.pgbackrest_repo_path"),
+            new,
+        );
+        let conf = "/etc/pgbackrest/pgbackrest.conf";
+        if let Ok(text) = std::fs::read_to_string(conf) {
+            let updated: Vec<String> = text
+                .lines()
+                .map(|l| {
+                    if l.starts_with("repo1-path=") {
+                        format!("repo1-path={new}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect();
+            if write_for_postgres(conf, &(updated.join("\n") + "\n"), 0o640).is_err() {
+                warn!("pgbackrest: could not rewrite repo1-path in {conf} (the marker is authoritative)");
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(format!("{pgdata}/pgbackrest-spool/archive/main/out")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("ok" | "error")
+            ) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(format!("{pgdata}/.pgbackrest_gap_pending"));
+    if let Ok(text) = std::fs::read_to_string(&state) {
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with("archive_migration_pending_new_path="))
+            .collect();
+        let body = if kept.is_empty() {
+            String::new()
+        } else {
+            kept.join("\n") + "\n"
+        };
+        if write_for_postgres(&state, &body, 0o640).is_err() {
+            warn!(
+                "pgbackrest: could not clear the pending-migration gate; the watcher will retry it"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// On every boot with archiving on: compare the anchor with the cluster on
+/// disk. No anchor next to an existing marker (a volume from before
+/// anchors): adopt the live identity. A different identity: the cluster
+/// was replaced, so move archiving to `<base>/cluster-<new sysid>`, where
+/// stanza-create and an immediate full follow; the previous cluster's
+/// archive stays untouched.
+pub fn reanchor_if_reidentified(pgdata: &str) {
+    if !Path::new(&format!("{pgdata}/global/pg_control")).exists() {
+        return;
+    }
+    let marker = format!("{pgdata}/.pgbackrest_repo_path");
+    if !Path::new(&marker).exists() {
+        return;
+    }
+    let Some((live_sysid, live_major)) = live_identity(pgdata) else {
+        warn!("pgbackrest: could not read the cluster identity; leaving the archive path as-is");
+        return;
+    };
+    let Some((anchor_sysid, anchor_major)) = read_anchor(pgdata) else {
+        match write_anchor(pgdata, &live_sysid, &live_major) {
+            Ok(()) => info!(
+                "pgbackrest: adopted repo-path anchor (sysid={live_sysid}, pg={live_major}) for the existing archive path"
+            ),
+            Err(_) => warn!(
+                "pgbackrest: could not write the repo-path anchor; cluster re-identification stays undetectable until it succeeds"
+            ),
+        }
+        return;
+    };
+    if anchor_sysid == live_sysid && anchor_major == live_major {
+        return;
+    }
+    let current = std::fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let base = env::var("WAL_ARCHIVE_PATH")
+        .ok()
+        .filter(|v| crate::pgbackrest::repo_path_is_usable(v))
+        .unwrap_or_else(|| "/pgbackrest".to_string());
+    let new = format!("{}/cluster-{live_sysid}", base.trim_end_matches('/'));
+    info!(
+        "pgbackrest: cluster re-identified (anchored sysid={anchor_sysid} pg={anchor_major}, on disk sysid={live_sysid} pg={live_major}); re-anchoring archiving from {current} to {new}"
+    );
+    if reanchor_repo_path(pgdata, &current, &new).is_err() {
+        warn!("pgbackrest: re-anchor to {new} did not complete; the backup watcher retries it. Archiving stays degraded until then — the database is starting regardless.");
+        return;
+    }
+    if write_anchor(pgdata, &live_sysid, &live_major).is_err() {
+        warn!("pgbackrest: re-anchored to {new} but could not write the anchor; the next boot re-runs this (idempotent)");
+        return;
+    }
+    info!(
+        "pgbackrest: re-anchored to {new}; stanza-create and an immediate full backup follow there. The previous cluster's archive is untouched at {current}."
+    );
+}
+
+/// After deriving a fresh marker: record the identity it was derived for.
+fn anchor_fresh_marker(pgdata: &str) {
+    if read_anchor(pgdata).is_some() {
+        return;
+    }
+    if let Some((sysid, major)) = live_identity(pgdata) {
+        if write_anchor(pgdata, &sysid, &major).is_err() {
+            warn!("pgbackrest: could not write the repo-path anchor for cluster {sysid}");
+        }
+    }
+}
+
 /// Screen `WAL_ARCHIVE_BUCKET`. A value that cannot name a bucket turns
 /// archiving off for this boot: the `WAL_ARCHIVE_*` variables are unset so
 /// nothing downstream uses them, and the sentinel records why. Returns
@@ -492,7 +666,9 @@ pub fn prepare(
     // fresh volume pg_control appears only after initdb; the initdb hook
     // writes the marker then.
     if Path::new(&format!("{pgdata}/global/pg_control")).exists() {
+        reanchor_if_reidentified(pgdata);
         let repo_path = derive_pgbackrest_repo_path(pgdata);
+        anchor_fresh_marker(pgdata);
         chown_to_postgres(&format!("{pgdata}/.pgbackrest_repo_path"));
         env::set_var("PGBACKREST_REPO1_PATH", &repo_path);
         info!(repo_path = %repo_path, "standalone PITR: using per-cluster repo1-path");
@@ -529,7 +705,8 @@ pub fn initdb_hook(pgdata: &str) -> anyhow::Result<()> {
     info!("pgbackrest: archive config written to {pgdata}/{ARCHIVE_CONF} during initdb");
     if Path::new(&format!("{pgdata}/global/pg_control")).exists() {
         let repo_path = derive_pgbackrest_repo_path(pgdata);
-        info!(repo_path = %repo_path, "pgbackrest: per-cluster repo path");
+        anchor_fresh_marker(pgdata);
+        info!("pgbackrest: per-cluster repo path = {repo_path}");
     }
     Ok(())
 }

@@ -136,7 +136,7 @@ max_connections setting:              200
     }
 }
 
-fn write_pgbackrest_repo_path_marker(marker: &str, path: &str) {
+pub fn write_pgbackrest_repo_path_marker(marker: &str, path: &str) {
     let tmp = format!("{marker}.{}.tmp", std::process::id());
     let write = || -> std::io::Result<()> {
         fs::write(&tmp, format!("{path}\n"))?;
