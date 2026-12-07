@@ -130,12 +130,21 @@ pub fn marker_flag(volume_root: &str, field: &str) -> bool {
 }
 
 /// Set one boolean field of the marker, keeping every other field.
+pub fn set_marker_flag(volume_root: &str, field: &str, value: bool) -> std::io::Result<()> {
+    set_marker_field(volume_root, field, serde_json::Value::Bool(value))
+}
+
+/// Set one field of the marker, keeping every other field.
 ///
-/// The post-upgrade tasks each clear their own flag, and they run beside one
-/// another: read, change and replace happen under an exclusive lock on a
+/// The post-upgrade tasks each write their own field, and they run beside
+/// one another: read, change and replace happen under an exclusive lock on a
 /// sibling file, so one task's write cannot put back a flag another has just
 /// cleared. The file is replaced by rename, with the mode and owner it had.
-pub fn set_marker_flag(volume_root: &str, field: &str, value: bool) -> std::io::Result<()> {
+pub fn set_marker_field(
+    volume_root: &str,
+    field: &str,
+    value: serde_json::Value,
+) -> std::io::Result<()> {
     use nix::fcntl::{Flock, FlockArg};
     use std::os::unix::fs::MetadataExt;
 
@@ -155,7 +164,7 @@ pub fn set_marker_flag(volume_root: &str, field: &str, value: bool) -> std::io::
     marker
         .as_object_mut()
         .ok_or_else(|| invalid("the upgrade marker is not a JSON object"))?
-        .insert(field.to_string(), serde_json::Value::Bool(value));
+        .insert(field.to_string(), value);
 
     let meta = std::fs::metadata(&path)?;
     let tmp = format!("{path}.{}.tmp", std::process::id());
