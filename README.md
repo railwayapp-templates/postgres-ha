@@ -812,6 +812,27 @@ This template supports PostgreSQL 14, 15, 16, 17, and 18. To upgrade:
 
 5. Delete old cluster after verification
 
+## Collation library changes
+
+An index on a text column is ordered by the collation library (glibc, ICU)
+that built it. When a volume ends up under another library version (a
+standalone database converted to HA from an image on an older Debian, or a
+move of the image's base distro), PostgreSQL warns about a collation version
+mismatch on every connection, and rows may no longer be found through those
+indexes.
+
+The leader checks for this at boot and on promotion. If a recorded version
+differs from the library's, it rebuilds every index that depends on the
+changed collation (`REINDEX INDEX CONCURRENTLY`; a plain `REINDEX` for an
+exclusion constraint) and only then refreshes the recorded versions. Each
+index is logged as `collation-refresh: reindexing <db>.<schema>.<index>`.
+Replicas rebuild nothing; they receive the new indexes through WAL.
+
+The rebuild needs free disk for a second copy of each index while it runs,
+and writes that copy to WAL. A database whose rebuild failed keeps its old
+recorded version, PostgreSQL keeps warning, and the next boot or promotion
+tries again.
+
 ## Security
 
 - All passwords are auto-generated and encrypted at rest

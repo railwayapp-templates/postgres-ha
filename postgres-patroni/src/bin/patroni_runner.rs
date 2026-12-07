@@ -1488,13 +1488,13 @@ fn main() -> Result<()> {
 /// site) — unconditional here, since collation refresh has no
 /// WAL_ARCHIVE_BUCKET gate to piggyback on.
 ///
-/// Safe to double-run with an on_role_change-triggered refresh (e.g. right
-/// after an actual promotion): refresh_collation_versions's SQL already
-/// no-ops per-database once nothing is mismatched.
+/// Safe beside an on_role_change-triggered pass (e.g. right after an actual
+/// promotion): refresh_collation_versions lets one pass run at a time, and a
+/// pass does nothing once no version is stale.
 fn spawn_collation_refresh() {
     tokio::spawn(async move {
         if wait_until_local_primary(Duration::from_secs(600)).await {
-            refresh_collation_versions();
+            refresh_collation_versions().await;
         }
     });
 }

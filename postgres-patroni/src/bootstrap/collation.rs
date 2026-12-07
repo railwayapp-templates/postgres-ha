@@ -1,62 +1,79 @@
-//! Collation version refresh
+//! Collation version repair on a Patroni leader
 //!
-//! Mirrors postgres-ssl's wrapper.sh fork_collation_refresh. Container image rebuilds
-//! (any minor version bump, not just a major one) can ship a newer glibc while the
-//! volume's databases still carry the old collation version stamp — postgres emits a
-//! WARNING on every connection to an affected database until it's refreshed.
+//! A text index is ordered by the collation library (glibc, ICU) that built
+//! it. When the library under a volume changes (an image on a newer distro,
+//! a standalone volume converted to HA), PostgreSQL records the old version
+//! and warns on every connection. Refreshing the recorded version alone
+//! silences the warning and keeps indexes ordered for the old library, so
+//! rows can no longer be found through them (2026-08-29). The dependent
+//! indexes are rebuilt first and the version refreshed only afterwards: the
+//! same check and rebuild the standalone server runs (`standalone_collation`).
 //!
-//! Must run on the primary: ALTER DATABASE fails with a read-only-transaction error on
-//! a replica. The corrected pg_database.datcollversion then reaches replicas through
-//! normal WAL streaming — no per-replica action needed, since a replica's own mismatch
-//! check compares that (replicated) stored value against its own locally-observed
-//! glibc, and both sides converge once every node in the cluster runs the same image.
+//! Must run on the primary: REINDEX and ALTER DATABASE fail on a replica.
+//! The rebuilt indexes and the refreshed pg_database.datcollversion reach
+//! the replicas through WAL, so no replica acts on its own. A database whose
+//! rebuild failed, or a pass cut short by a demotion, keeps its stale
+//! version and is tried again on the next boot or promotion.
 
-use super::{read_credentials, run_psql};
+use super::read_credentials;
 use crate::pgdata;
+use crate::standalone_collation::{connect_as, repair_stale_collations, Login};
 use std::fs;
+use tracing::{info, warn};
 
-const REFRESH_ALL_DATABASES_SQL: &str = r#"
-DO $body$
-DECLARE
-  db record;
-BEGIN
-  FOR db IN
-    SELECT datname FROM pg_database
-    WHERE datallowconn AND datname <> 'template0'
-  LOOP
-    BEGIN
-      EXECUTE format('ALTER DATABASE %I REFRESH COLLATION VERSION', db.datname);
-    EXCEPTION WHEN OTHERS THEN
-      NULL;
-    END;
-  END LOOP;
-END
-$body$;
-"#;
+/// Session advisory lock key for one repair pass at a time ("RWcr" + 1).
+const PASS_LOCK_KEY: i64 = 0x5257_6372_0000_0001;
 
-/// Refresh collation versions on all connectable databases. No-op on PG < 15
-/// (`ALTER DATABASE ... REFRESH COLLATION VERSION` was introduced in PG 15) and when
-/// PG_VERSION can't be read (pre-initdb).
-pub fn refresh_collation_versions() {
+/// Rebuild what depends on a changed collation, then refresh the recorded
+/// versions, in every connectable database. Does nothing when PG_VERSION
+/// cannot be read (before initdb).
+pub async fn refresh_collation_versions() {
     let pg_version_file = format!("{}/PG_VERSION", pgdata());
     let pg_major: u32 = match fs::read_to_string(&pg_version_file) {
         Ok(v) => v.trim().parse().unwrap_or(0),
         Err(_) => return,
     };
-    if pg_major < 15 {
+    if pg_major < 13 {
         return;
     }
 
-    let superuser = match read_credentials() {
-        Ok(c) => c.superuser,
+    let login = match read_credentials() {
+        Ok(c) => Login {
+            user: c.superuser,
+            password: c.superuser_pass,
+        },
         Err(e) => {
-            tracing::warn!(error = %e, "collation-refresh: could not read credentials");
+            warn!(error = %e, "collation-refresh: could not read credentials");
             return;
         }
     };
 
-    match run_psql(&superuser, REFRESH_ALL_DATABASES_SQL) {
-        Ok(_) => tracing::info!("collation-refresh: completed for all databases"),
-        Err(e) => tracing::warn!(error = %e, "collation-refresh: failed"),
+    // The boot pass and a promotion's callback can start within seconds of
+    // each other. Two passes would rebuild the same indexes at once, and
+    // one would drop the unfinished copy the other is still building. The
+    // lock lasts as long as this connection.
+    let pass = match connect_as(&login, "postgres").await {
+        Ok(client) => client,
+        Err(e) => {
+            warn!(error = %e, "collation-refresh: could not connect; will retry on the next boot or promotion");
+            return;
+        }
+    };
+    match pass
+        .query_one("SELECT pg_try_advisory_lock($1)", &[&PASS_LOCK_KEY])
+        .await
+    {
+        Ok(row) if row.get::<_, bool>(0) => {}
+        Ok(_) => {
+            info!("collation-refresh: another pass is already running on this server; leaving it to that one");
+            return;
+        }
+        Err(e) => {
+            warn!(error = %e, "collation-refresh: could not take the pass lock; will retry on the next boot or promotion");
+            return;
+        }
     }
+
+    repair_stale_collations(&login, pg_major, None).await;
+    drop(pass);
 }

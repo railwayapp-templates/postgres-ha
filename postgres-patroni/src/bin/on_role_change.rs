@@ -44,6 +44,7 @@ fn main() {
 
     let node_name = get_node_name();
     let telemetry = Telemetry::from_env("postgres-ha");
+    let mut promoted = false;
 
     let event = match (role.map(|s| s.as_str()), scope, node_name) {
         (Some("master" | "primary"), Some(scope), Some(node)) => {
@@ -63,13 +64,13 @@ fn main() {
                 info!(repo_path = %repo_path, "pgbackrest: repo-path marker refreshed on promotion to primary");
             }
 
-            refresh_collation_versions();
+            promoted = true;
 
             // A promoted node may carry a pg_stat_statements that lags what
             // the image ships (e.g. it booted as a replica during a rolling
             // update, so the boot-time reconcile skipped it and no primary
             // ever ran the update). Reconcile on promotion, same
-            // frequency-gap reasoning as refresh_collation_versions above;
+            // frequency-gap reasoning as refresh_collation_versions below;
             // no-ops once versions match.
             reconcile_pg_stat_statements();
 
@@ -99,8 +100,24 @@ fn main() {
         },
     };
 
-    // Send telemetry before exiting
+    // Send telemetry before the collation pass: a pass that has indexes to
+    // rebuild can run for a long time, and the failover event must not wait
+    // for it. Patroni kills a running callback when the next role change
+    // fires; a pass cut short leaves the versions stale, and the next boot
+    // or promotion starts over.
     telemetry.send(event);
+
+    if promoted {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(refresh_collation_versions()),
+            Err(e) => {
+                tracing::warn!(error = %e, "collation-refresh: could not start; will retry on the next boot or promotion")
+            }
+        }
+    }
 
     // Always exit 0 to not block Patroni
     std::process::exit(0);
