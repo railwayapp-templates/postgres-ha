@@ -253,6 +253,12 @@ pub async fn run_monitoring_loop(
                 ) {
                     StartupTick::Healthy => {
                         info!(elapsed_without_progress = startup_elapsed, "Patroni healthy, starting monitoring");
+                        // A wipe at this boot is followed by its clone inside
+                        // this loop, so the boot-time clear never sees the
+                        // clone that completes here: without this one a
+                        // member whose wipes all worked still runs into the
+                        // cap on a later, unrelated interruption.
+                        clear_clone_wipe_attempts(&volume_root());
                         break;
                     }
                     StartupTick::Progressing => {
@@ -491,6 +497,28 @@ pub async fn run_monitoring_loop(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Ledger of incomplete-clone wipes, kept at the VOLUME ROOT rather than inside
+/// pgdata — the wipe empties pgdata, so a counter stored in there would reset
+/// itself on every pass and could never bound anything.
+pub fn clone_wipe_ledger_path(volume_root: &str) -> String {
+    format!("{}/.railway_clone_wipe_attempts", volume_root)
+}
+
+/// Called once a complete clone is observed: pg_control present at boot, or
+/// Postgres running at the end of startup. The volume is healthy, so the
+/// previous wipes did their job and must not count against a future,
+/// unrelated interruption.
+pub fn clear_clone_wipe_attempts(volume_root: &str) {
+    let path = clone_wipe_ledger_path(volume_root);
+    if Path::new(&path).exists() {
+        if let Err(e) = std::fs::remove_file(&path) {
+            warn!(path = %path, error = %e, "Failed to clear the clone-wipe ledger");
+        } else {
+            info!("Complete clone present — cleared the clone-wipe ledger");
         }
     }
 }

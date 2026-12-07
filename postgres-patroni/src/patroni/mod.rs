@@ -37,7 +37,7 @@ pub use credential_pin::{
     ROTATION_JOURNAL_FILE,
 };
 pub use health::check_health;
-pub use monitoring::run_monitoring_loop;
+pub use monitoring::{clear_clone_wipe_attempts, clone_wipe_ledger_path, run_monitoring_loop};
 pub use reconcile::reconcile_pgbackrest_archive_config;
 pub use self_heal::spawn as spawn_self_heal_watcher;
 pub use slot_recovery::spawn as spawn_slot_recovery_watcher;
