@@ -340,11 +340,18 @@ jobs:
           IMG="${{ env.IMAGE_PREFIX }}/postgres-patroni"
           TAG="${{ matrix.minor }}${{ env.BETA_SUFFIX }}"
 
+          # The base the Dockerfile really builds on: the distro-suffixed
+          # upstream tag. The unsuffixed one would key the gate on a base the
+          # image does not use the day upstream moves it.
           GATE_OK=true
+          DISTRO=$(sed -nE 's/^ARG DEBIAN_RELEASE=([a-z0-9]+)$/\1/p' postgres-patroni/Dockerfile) || GATE_OK=false
+          [ -n "$DISTRO" ] || GATE_OK=false
+          BASE="postgres:${{ matrix.minor }}-${DISTRO}"
+
           CODE_KEY=$(git rev-parse HEAD:postgres-patroni HEAD:common HEAD:Cargo.toml HEAD:Cargo.lock | sha256sum | cut -c1-16) || GATE_OK=false
-          BASE_DIGEST=$(docker buildx imagetools inspect "postgres:${{ matrix.minor }}" --format '{{json .Manifest.Digest}}' | tr -d '"') || GATE_OK=false
-          docker pull -q "postgres:${{ matrix.minor }}" >/dev/null || GATE_OK=false
-          PKG_KEY=$(docker run --rm "postgres:${{ matrix.minor }}" bash -c "apt-get update -qq >/dev/null 2>&1; apt list --upgradable 2>/dev/null | sort" | sha256sum | cut -c1-16) || GATE_OK=false
+          BASE_DIGEST=$(docker buildx imagetools inspect "$BASE" --format '{{json .Manifest.Digest}}' | tr -d '"') || GATE_OK=false
+          docker pull -q "$BASE" >/dev/null || GATE_OK=false
+          PKG_KEY=$(docker run --rm "$BASE" bash -c "apt-get update -qq >/dev/null 2>&1; apt list --upgradable 2>/dev/null | sort" | sha256sum | cut -c1-16) || GATE_OK=false
 
           if [ "$GATE_OK" != "true" ] || [ -z "$CODE_KEY" ] || [ -z "$BASE_DIGEST" ] || [ -z "$PKG_KEY" ]; then
             echo "::warning::content gate failed for ${TAG}; building unconditionally"

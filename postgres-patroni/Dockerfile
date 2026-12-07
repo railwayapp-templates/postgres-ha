@@ -18,6 +18,20 @@ ARG POSTGRES_VERSION=18
 # apt package names (postgresql-<major>-pgvector) are per-major only.
 ARG POSTGRES_IMAGE_TAG=${POSTGRES_VERSION}
 
+# Debian release of the upstream image, pinned. The unsuffixed upstream tag
+# (postgres:17, postgres:17.12) follows whichever Debian release
+# docker-library currently prefers: on 2026-08-29 it moved from bookworm
+# (glibc 2.36) to trixie (glibc 2.41) with no change on our side, and
+# postgres-ssl's daily rebuild republished the same tags on the new glibc.
+# A new glibc orders text differently, so every index on a text column of a
+# volume built under the old one is in the wrong order and rows stop being
+# found through it. Every tag this repo publishes is on trixie today (each
+# postgres:<tag> has the digest of postgres:<tag>-trixie), so trixie is the
+# value that changes nothing. Moving it is a decision for a PR of its own:
+# the next boot of every volume then runs on another glibc. The build
+# workflow's content gate reads this ARG.
+ARG DEBIAN_RELEASE=trixie
+
 # ============================================================
 # Rust builder stage: Compile all Rust binaries (local builds)
 # ============================================================
@@ -49,7 +63,7 @@ COPY --from=rust-builder-local-output / /
 # ============================================================
 # Final stage: PostgreSQL with Patroni HA
 # ============================================================
-FROM postgres:${POSTGRES_IMAGE_TAG} AS ha
+FROM postgres:${POSTGRES_IMAGE_TAG}-${DEBIAN_RELEASE} AS ha
 
 ARG PATRONI_VERSION=4.1.3
 
