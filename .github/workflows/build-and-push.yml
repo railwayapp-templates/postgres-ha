@@ -36,7 +36,7 @@ env:
   # Which major version gets the "latest" tag
   LATEST_POSTGRES_MAJOR: 18
   # Component versions (update these to release new versions)
-  ETCD_VERSION: "3.6.6"
+  ETCD_VERSION: "3.6.17"
   HAPROXY_VERSION: "3.2"
   ALPINE_VERSION: "3.19"
   # No suffix - publish to regular tags
