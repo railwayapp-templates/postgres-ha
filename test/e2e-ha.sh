@@ -1144,6 +1144,8 @@ t_watcher_initial_full() {
   fi
   if ! docker exec -u postgres "$leader" bash -e -o pipefail -c "$(_pgbackrest_env_preamble)
     pgbackrest --stanza=main info --output=json | python3 -m json.tool >/dev/null
+    env PGBACKREST_START_FAST=y pgbackrest help backup start-fast | grep -Fx \"current: true\"
+    env -u PGBACKREST_START_FAST pgbackrest help backup start-fast | grep -Fx \"current: false\"
     for setting in backup:1 archive-push:3 archive-get:3 restore:24; do
       output=\$(pgbackrest help \"\${setting%:*}\" process-max)
       grep -F \"current: \${setting#*:}\" <<<\"\$output\"
@@ -1157,6 +1159,100 @@ t_watcher_initial_full() {
   ok t_watcher_initial_full
   note "initial full landed on leader=$leader"
   teardown_scope "$scope"
+}
+
+# The watcher adds --start-fast when a spread backup-start checkpoint could
+# reach pgBackRest's db-timeout (2 x completion_target x checkpoint_timeout,
+# see backup_start_fast_arg), and leaves the decision to the operator when
+# PGBACKREST_START_FAST is set.
+t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
+  local t=t_backup_start_fast_when_checkpoint_outlasts_db_timeout
+  local scope=t-start-fast-${PG_VERSION}
+  local line="backup start: a spread checkpoint could wait up to 2160s"
+  local n1 n2 n3 leader etcd_hosts applied fulls_before second
+  for mode in heuristic explicit; do
+    reset_bucket
+    etcd_hosts=$(setup_etcd_cluster "$scope")
+    # shellcheck disable=SC2046
+    if [ "$mode" = explicit ]; then
+      read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts" $(archive_env_fast_watcher) \
+        -e PGBACKREST_START_FAST=n)
+    else
+      read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts" $(archive_env_fast_watcher))
+    fi
+    leader=$(wait_for_leader "$scope" 240) || {
+      ko "$t" "no leader ($mode)"
+      fail_dump "$t" "$n1" "$n2" "$n3"
+      teardown_scope "$scope"
+      return
+    }
+    wait_for_stanza_create "$leader" 90 || {
+      ko "$t" "no stanza-create ($mode)"
+      teardown_scope "$scope"
+      return
+    }
+    psql_leader "$leader" -c "SELECT pg_switch_wal();" >/dev/null
+    if ! wait_for_watcher_backup "$leader" full 120; then
+      ko "$t" "watcher did not take initial full within 120s ($mode)"
+      fail_dump "$t" "$leader"
+      teardown_scope "$scope"
+      return
+    fi
+    # The watcher takes the initial full as soon as there is a leader, which
+    # can be before a setting made here is live. So set checkpoint_timeout,
+    # see it applied, and only then have the watcher take the full this test
+    # reads. 20min x 0.9 x 2 = 2160s > 1800s db-timeout. Reloadable, so no
+    # restart.
+    psql_leader "$leader" -c "ALTER SYSTEM SET checkpoint_timeout = '20min';" \
+      -c "SELECT pg_reload_conf();" >/dev/null
+    applied=""
+    for _ in $(seq 1 30); do
+      applied=$(psql_leader "$leader" -At -c "SHOW checkpoint_timeout" 2>/dev/null)
+      [ "$applied" = "20min" ] && break
+      sleep 1
+    done
+    if [ "$applied" != "20min" ]; then
+      ko "$t" "checkpoint_timeout is '$applied', not 20min, after the reload ($mode)"
+      fail_dump "$t" "$leader"
+      teardown_scope "$scope"
+      return
+    fi
+    fulls_before=$(count_watcher_backup_logs "$leader" full)
+    # Backdate last_full_at so the next poll fires another full.
+    docker exec -u postgres "$leader" bash -c '
+      f=/var/lib/postgresql/data/pgdata/.pgbackrest_backup_state
+      grep -v "^last_full_at=" "$f" > "$f.tmp" 2>/dev/null || true
+      echo "last_full_at=0" >> "$f.tmp"
+      mv "$f.tmp" "$f"
+    '
+    second=0
+    for _ in $(seq 1 60); do
+      if [ "$(count_watcher_backup_logs "$leader" full)" -gt "$fulls_before" ]; then second=1; break; fi
+      sleep 3
+    done
+    if [ "$second" != "1" ]; then
+      ko "$t" "no full after checkpoint_timeout=20min was applied ($mode)"
+      fail_dump "$t" "$leader"
+      teardown_scope "$scope"
+      return
+    fi
+    if [ "$mode" = heuristic ]; then
+      if ! grep -qF "$line" <<<"$(docker logs "$leader" 2>&1)"; then
+        ko "$t" "watcher did not switch to --start-fast for checkpoint_timeout=20min"
+        fail_dump "$t" "$leader"
+        teardown_scope "$scope"
+        return
+      fi
+    elif grep -qF "backup start: a spread checkpoint" <<<"$(docker logs "$leader" 2>&1)"; then
+      ko "$t" "watcher overrode an explicit PGBACKREST_START_FAST"
+      fail_dump "$t" "$leader"
+      teardown_scope "$scope"
+      return
+    fi
+    teardown_scope "$scope"
+  done
+  ok "$t"
+  note "--start-fast chosen for checkpoint_timeout=20min; explicit PGBACKREST_START_FAST left alone"
 }
 
 t_watcher_periodic_full() {
@@ -7079,6 +7175,13 @@ t_ha_returning_member_adopts_rotated_password_after_dcs_outage() {
     "t-away-dcs-${PG_VERSION}" off sent dcs-down
 }
 
+# The same outage on the template's shape, where a member whose variable
+# differs from its pin is otherwise stopped before Patroni starts.
+t_ha_returning_member_waits_for_the_cluster_to_answer() {
+  run_returning_member_case t_ha_returning_member_waits_for_the_cluster_to_answer \
+    "t-away-wait-${PG_VERSION}" on enforced dcs-down
+}
+
 # Seed $vol with a vanilla PostgreSQL data dir carrying the replication-slot
 # population a reverted HA root inherits: two Patroni member slots (physical,
 # reserved — what the leader holds for `postgres-2`/`postgres-3`), one physical
@@ -8444,6 +8547,7 @@ ALL_TESTS=(
   t_archiving_boot
   t_pitr_happy_path
   t_watcher_initial_full
+  t_backup_start_fast_when_checkpoint_outlasts_db_timeout
   t_watcher_periodic_full
   t_watcher_periodic_diff
   t_watcher_gap_recovery_full
@@ -8544,6 +8648,7 @@ ALL_TESTS=(
   t_ha_returning_member_adopts_rotated_password
   t_ha_returning_member_adopts_rotated_password_without_etcd_auth
   t_ha_returning_member_adopts_rotated_password_after_dcs_outage
+  t_ha_returning_member_waits_for_the_cluster_to_answer
   # fresh-cluster start ordering, with the production template's variables
   # (etcd-1-only ETCD_INITIAL_CLUSTER, PATRONI_WAIT_FOR_LEADER on 2/3): any
   # start order forms one cluster led by postgres-1, which alone runs initdb
