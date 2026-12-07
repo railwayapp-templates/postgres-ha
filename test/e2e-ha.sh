@@ -4563,6 +4563,106 @@ t_ha_pghost_pgport_unset() {
   teardown_scope "$scope"
 }
 
+# A healthy member must not report errors. Patroni writes its whole log to
+# stderr and Postgres inherits the stream, so before the runner split it every
+# line of a healthy node (the 10-second heartbeat, each checkpoint) reached the
+# platform as an error and a real one was lost among them (issue 218). Routine
+# lines belong on stdout, a failing statement stays on stderr, and the opt-out
+# puts everything back where it was.
+t_ha_routine_logs_leave_stderr() {
+  local t=t_ha_routine_logs_leave_stderr
+  local scope=t-logsplit-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || { ko $t "no leader elected"; fail_dump $t "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  if ! wait_for_replication "$scope" 2 240; then
+    ko $t "replicas did not stream"; fail_dump $t "$leader"; teardown_scope "$scope"; return
+  fi
+
+  # Patroni's heartbeat, every loop_wait (10 s) on a settled member.
+  local heartbeat='INFO: no action. I am'
+  local deadline=$(($(date +%s) + 90)) seen=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if docker logs "$leader" 2>&1 | grep -qF "$heartbeat"; then seen=1; break; fi
+    sleep 3
+  done
+  if [ "$seen" != 1 ]; then
+    ko $t "the leader never logged Patroni's heartbeat"; fail_dump $t "$leader"; teardown_scope "$scope"; return
+  fi
+
+  # A statement that fails, with a text no other line carries.
+  psql_leader "$leader" -c "select 1/0 as logsplit_probe" >/dev/null 2>&1 || true
+  sleep 3
+
+  local out err
+  out=$(docker logs "$leader" 2>/dev/null)
+  err=$(docker logs "$leader" 2>&1 >/dev/null)
+
+  if ! grep -qF "$heartbeat" <<<"$out"; then
+    ko $t "Patroni's heartbeat is not on stdout ($(grep -cF "$heartbeat" <<<"$err") on stderr)"
+    teardown_scope "$scope"; return
+  fi
+  if ! grep -qE ' LOG:  .*ready to accept connections' <<<"$out"; then
+    ko $t "the server's 'ready to accept connections' is not on stdout"
+    grep -E 'ready to accept' <<<"$err" | head -3 | sed 's/^/    stderr: /'
+    teardown_scope "$scope"; return
+  fi
+  local routine_on_err
+  routine_on_err=$(grep -cE ' (INFO|LOG|NOTICE|DEBUG[1-5]?):( |$)' <<<"$err" || true)
+  if [ "$routine_on_err" != 0 ]; then
+    ko $t "$routine_on_err routine lines still on stderr"
+    grep -E ' (INFO|LOG|NOTICE|DEBUG[1-5]?):( |$)' <<<"$err" | head -5 | sed 's/^/    stderr: /'
+    teardown_scope "$scope"; return
+  fi
+  if ! grep -qE ' ERROR:  division by zero' <<<"$err" \
+     || ! grep -qE ' STATEMENT:  select 1/0 as logsplit_probe' <<<"$err"; then
+    ko $t "the failed statement (ERROR and its STATEMENT) is not on stderr"
+    grep -E 'division by zero|logsplit_probe' <<<"$out" | head -3 | sed 's/^/    stdout: /'
+    teardown_scope "$scope"; return
+  fi
+  if grep -qE 'division by zero|logsplit_probe' <<<"$out"; then
+    ko $t "the failed statement leaked to stdout"
+    teardown_scope "$scope"; return
+  fi
+
+  # The opt-out: a replica restarted with it keeps the old behaviour.
+  local replica="$n1"; [ "$replica" = "$leader" ] && replica="$n2"
+  docker rm -f "$replica" >/dev/null 2>&1 || true
+  docker run -d --name "$replica" --label "$HA_LABEL" --network "$NET" \
+    --hostname "$replica" \
+    -e "PATRONI_ENABLED=true" \
+    -e "PATRONI_NAME=${replica}" \
+    -e "PATRONI_SCOPE=${scope}" \
+    -e "RAILWAY_PRIVATE_DOMAIN=${replica}" \
+    -e "PATRONI_ETCD3_HOSTS=${etcd_hosts}" \
+    -e "POSTGRES_PASSWORD=test" \
+    -e "PATRONI_REPLICATION_PASSWORD=replpass" \
+    -e "PATRONI_SUPERUSER_PASSWORD=test" \
+    -e "PGDATA=/var/lib/postgresql/data/pgdata" \
+    -e "LOG_SEVERITY_SPLIT_DISABLED=1" \
+    -v "${replica}-vol:/var/lib/postgresql/data" \
+    "$IMAGE" >/dev/null
+  deadline=$(($(date +%s) + 120)); seen=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if docker logs "$replica" 2>&1 >/dev/null | grep -qF "$heartbeat"; then seen=1; break; fi
+    sleep 3
+  done
+  if [ "$seen" != 1 ]; then
+    ko $t "with LOG_SEVERITY_SPLIT_DISABLED=1 Patroni's heartbeat did not stay on stderr"
+    fail_dump $t "$replica"; teardown_scope "$scope"; return
+  fi
+  if docker logs "$replica" 2>/dev/null | grep -qF "$heartbeat"; then
+    ko $t "with LOG_SEVERITY_SPLIT_DISABLED=1 Patroni's heartbeat still went to stdout"
+    teardown_scope "$scope"; return
+  fi
+
+  ok $t
+  note "leader=$leader: heartbeat and server LOG on stdout, 0 routine lines on stderr, failed statement on stderr; opt-out on $replica keeps stderr"
+  teardown_scope "$scope"
+}
+
 # H6. restore-gate state log line fires on every node on boot. Pins
 # port commit 2eeb86e (postgres-ssl PR #57 equivalent). All 3 nodes —
 # leader and replicas — must log the restore-gate state when
@@ -8895,6 +8995,7 @@ ALL_TESTS=(
   t_ha_slot_recovery_recreates_invalidated_slot
   t_ha_wal_archive_stall_dwell_gates_reinit
   t_ha_pghost_pgport_unset
+  t_ha_routine_logs_leave_stderr
   t_ha_upgrade_marker_blocks_boot
   t_ha_major_mismatch_blocks_boot
   t_ha_job_refused_while_runtime_live

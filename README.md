@@ -643,6 +643,19 @@ Access the HAProxy stats dashboard at `http://haproxy.railway.internal:8404/stat
 
 Requests to the stats page are not access-logged (the entrypoint reads it every 5s).
 
+### Log streams
+
+A log pipeline that reads severity from the stream (Railway shows stdout as
+info and stderr as error) needs routine lines on stdout. Patroni writes its
+whole log to stderr and the Postgres server it starts inherits that stream, so
+`patroni-runner` reads it and moves each line that names a routine level
+(`INFO`, `LOG`, `NOTICE`, `DEBUG`) to stdout. `WARNING`, `ERROR`, `FATAL` and
+`PANIC` stay on stderr with their `DETAIL`, `HINT` and `STATEMENT` lines, and
+so does a traceback or any line whose level the runner cannot read.
+
+Set `LOG_SEVERITY_SPLIT_DISABLED=1` on a Postgres node to leave everything on
+stderr.
+
 ### Uptime SLI lines
 
 Each HAProxy replica opens a Postgres handshake on its own port 5432 every 10 seconds, without logging in, and logs the result:
