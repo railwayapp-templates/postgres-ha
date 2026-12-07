@@ -11,10 +11,11 @@ use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use postgres_patroni::pgbackrest::read_wal_level;
 use postgres_patroni::{
-    cert_expires_within, cert_key_is_p384, ensure_image_preload_libraries, initdb_started_marker,
-    is_patroni_enabled, is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir,
-    standalone_collation, standalone_config_restore, standalone_pitr, standalone_post_upgrade,
-    standalone_restore, sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
+    cert_expires_within, cert_key_is_p384, ensure_image_preload_libraries,
+    ensure_standalone_max_connections, initdb_started_marker, is_patroni_enabled,
+    is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir, standalone_collation,
+    standalone_config_restore, standalone_pitr, standalone_post_upgrade, standalone_restore,
+    sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
 };
 use std::env;
 use std::io::Write;
@@ -415,6 +416,11 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
+        }
+
+        // max_connections = 500 unless the data directory sets its own.
+        if let Err(e) = ensure_standalone_max_connections(&pgdata) {
+            warn!(error = %e, "Failed to set max_connections in postgresql.auto.conf");
         }
 
         // Ensure the image's preload libraries (pg_stat_statements, pgaudit)
