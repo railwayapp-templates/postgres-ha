@@ -3571,6 +3571,85 @@ t_ha_selfheal_stands_down_during_upgrade() {
   teardown_scope "$scope"
 }
 
+# A running replica can be re-cloned in place: by self-heal's POST
+# /reinitialize, by Patroni after a failed rewind or a diverged timeline, by an
+# operator's `patronictl reinit`. Patroni answers /health with 200 only while
+# Postgres runs, so the wrapper's steady-state health loop sees every check
+# fail for as long as the clone takes. It used to exit after 3 failed checks
+# 5 s apart, which killed pg_basebackup about 15 s in and left a control-less
+# pgdata for the next boot to wipe. The clone here is rate-limited to outlast
+# that by a wide margin, and has to finish without the container exiting.
+t_ha_reclone_of_running_replica_outlasts_health_loop() {
+  local t=t_ha_reclone_of_running_replica_outlasts_health_loop
+  local scope=t-reclone-${PG_VERSION}
+  local pg_control=/var/lib/postgresql/data/pgdata/global/pg_control
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  local n1 n2 n3
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || {
+    ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+  }
+  wait_for_replication "$scope" 2 240 || {
+    ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  }
+  local r="" c
+  for c in "$n1" "$n2" "$n3"; do [ "$c" = "$leader" ] || { r="$c"; break; }; done
+
+  # About 140 MB cloned at 4 MB/s: at least 30 s of failed health checks.
+  docker exec "$leader" pgbench -i -q -s 8 -U postgres -h /var/run/postgresql postgres >/dev/null 2>&1 || {
+    ko "$t" "pgbench -i failed on $leader"; teardown_scope "$scope"; return
+  }
+  run_patroni_node "$scope" "$etcd_hosts" "$r" -e POSTGRES_BASEBACKUP_MAX_RATE=4M
+  # The startup loop already tolerates a clone; only the loop that follows
+  # it is under test, so the member must be in it before the re-clone starts.
+  if ! wait_for_log_line "$r" "Health monitoring active" 240 || ! wait_for_replication "$scope" 2 240; then
+    ko "$t" "$r did not reach steady state before the re-clone"; fail_dump "$t" "$r"; teardown_scope "$scope"; return
+  fi
+
+  docker exec "$r" curl -sf -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d '{"force": true}' http://localhost:8008/reinitialize || {
+    ko "$t" "POST /reinitialize was refused on $r"; fail_dump "$t" "$r"; teardown_scope "$scope"; return
+  }
+  local deadline=$(($(date +%s) + 60)) started=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if ! docker exec "$r" test -f "$pg_control" 2>/dev/null; then started=$(date +%s); break; fi
+    sleep 1
+  done
+  [ "$started" -ne 0 ] || {
+    ko "$t" "the data directory was never wiped for the re-clone"; fail_dump "$t" "$r"; teardown_scope "$scope"; return
+  }
+
+  local back=0 clone_secs=0
+  deadline=$((started + 300))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(docker inspect -f '{{.State.Running}}' "$r" 2>/dev/null)" = "true" ] || break
+    if docker exec "$r" test -f "$pg_control" 2>/dev/null; then
+      [ "$clone_secs" -ne 0 ] || clone_secs=$(($(date +%s) - started))
+      if wait_for_replication "$scope" 2 1; then back=1; break; fi
+    fi
+    sleep 2
+  done
+
+  if logs_contain "$r" "Patroni unresponsive - exiting" \
+     || [ "$(docker inspect -f '{{.State.Running}}' "$r" 2>/dev/null)" != "true" ]; then
+    ko "$t" "the health loop exited during the re-clone and killed pg_basebackup"
+    fail_dump "$t" "$r"; teardown_scope "$scope"; return
+  fi
+  if [ "$back" -ne 1 ]; then
+    ko "$t" "$r was not streaming again 300 s after the re-clone started"
+    fail_dump "$t" "$r" "$leader"; teardown_scope "$scope"; return
+  fi
+  if [ "$clone_secs" -lt 20 ]; then
+    ko "$t" "the clone took ${clone_secs}s, too short to cross the 15 s the health loop used to allow; the run proves nothing"
+    teardown_scope "$scope"; return
+  fi
+
+  ok "$t"
+  note "replica=$r re-cloned in place: ${clone_secs}s without pg_control, container never exited"
+  teardown_scope "$scope"
+}
+
 # The reseed contract, end to end. The HA workflow writes {"phase":"reseed"}
 # onto each replica's volume before pausing failover; after the leader is
 # upgraded the replica is repinned and redeployed, and THAT boot rebuilds it:
@@ -9096,6 +9175,7 @@ ALL_TESTS=(
   t_ha_job_refused_while_runtime_live
   t_ha_runtime_refused_while_job_locked
   t_ha_selfheal_stands_down_during_upgrade
+  t_ha_reclone_of_running_replica_outlasts_health_loop
   # reseed marker: the boot that rebuilds a replica across majors, and the
   # refusal when the wipe would run without a live clone source
   t_ha_reseed_marker_reclone
