@@ -1737,7 +1737,7 @@ t_ha_pgaudit_preloaded_by_image() {
   for member in "$n1" "$n2" "$n3"; do
     wait_for_pg_accepting "$member" 120 || { ko "$t" "$member not accepting"; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
     libs=$(docker exec -u postgres "$member" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
-    assert_eq "$libs" "pg_stat_statements,pgaudit" "fresh cluster preloads both image libraries on $member" || { ko "$t" ""; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
+    assert_eq "$libs" "pg_stat_statements,pgaudit,pg_cron" "fresh cluster preloads every image library on $member" || { ko "$t" ""; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
   done
 
   # One session: the SET scopes pgaudit.log to it, and the CREATE TABLE is
@@ -1784,7 +1784,7 @@ t_ha_pgaudit_preloaded_by_image() {
   deadline=$(($(date +%s) + 180)); found=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
     libs=$(docker exec -u postgres "$replica" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
-    if [ "$libs" = "pg_stat_statements,auto_explain,pgaudit" ]; then found=1; break; fi
+    if [ "$libs" = "pg_stat_statements,auto_explain,pgaudit,pg_cron" ]; then found=1; break; fi
     sleep 3
   done
   [ "$found" = "1" ] || { ko "$t" "the rebooted member did not load DCS list + pgaudit (SHOW: '$libs')"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
@@ -1795,6 +1795,76 @@ t_ha_pgaudit_preloaded_by_image() {
 
   ok "$t"
   note "leader=$leader; fresh cluster preloaded pgaudit on all members; audit line logged; catalog replicated to $replica; DCS kept pg_stat_statements alone; an operator DCS library was kept on $replica's next boot without DCS being rewritten"
+  teardown_scope "$scope"
+}
+
+# pg_cron is preloaded on every member like pgaudit: its scheduler is a
+# background worker that only starts from shared_preload_libraries. Each job
+# runs over a libpq connection with no password, which this cluster's pg_hba
+# refuses over TCP (scram) and trusts on the unix socket, so each member
+# points cron.host at the socket directory; the job running at all proves
+# it. The launcher runs on the leader only, and a job scheduled before a
+# switchover keeps running on the new leader, whose launcher starts when its
+# recovery ends.
+t_ha_pg_cron_preloaded_by_image() {
+  local t=t_ha_pg_cron_preloaded_by_image
+  local scope=t-pgcron-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  local member host launchers
+  for member in "$n1" "$n2" "$n3"; do
+    wait_for_pg_accepting "$member" 120 || { ko "$t" "$member not accepting"; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
+    host=$(docker exec -u postgres "$member" psql -tAc "SHOW cron.host" 2>/dev/null)
+    assert_eq "$host" "/var/run/postgresql" "cron.host is the unix socket directory on $member" || { ko "$t" ""; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
+    launchers=$(docker exec -u postgres "$member" psql -tAc "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pg_cron launcher'" 2>/dev/null)
+    if [ "$member" = "$leader" ]; then
+      assert_eq "$launchers" "1" "the leader runs the pg_cron launcher" || { ko "$t" ""; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
+    else
+      assert_eq "$launchers" "0" "replica $member runs no pg_cron launcher" || { ko "$t" ""; fail_dump "$t" "$member"; teardown_scope "$scope"; return; }
+    fi
+  done
+
+  if ! psql_leader "$leader" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION pg_cron" \
+       -c "CREATE TABLE cron_ticks (at timestamptz)" \
+       -c "SELECT cron.schedule('tick', '1 seconds', 'INSERT INTO cron_ticks VALUES (now())')" >/dev/null 2>&1; then
+    ko "$t" "CREATE EXTENSION pg_cron / cron.schedule failed on the leader"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+  local deadline=$(($(date +%s) + 30)) ticks=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    ticks=$(psql_leader "$leader" -tAc "SELECT count(*) FROM cron_ticks" 2>/dev/null)
+    [ "${ticks:-0}" -ge 2 ] && break
+    sleep 1
+  done
+  [ "${ticks:-0}" -ge 2 ] || { ko "$t" "the job did not run on the leader (ticks=$ticks): $(psql_leader "$leader" -tAc "SELECT status || ': ' || return_message FROM cron.job_run_details ORDER BY runid DESC LIMIT 1" 2>&1)"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  local candidate=""
+  for member in "$n1" "$n2" "$n3"; do
+    if [ "$member" != "$leader" ]; then candidate="$member"; break; fi
+  done
+  local old_leader="$leader"
+  if ! docker exec "$old_leader" patronictl -c /etc/patroni/patroni.yml switchover "$scope" \
+       --leader "$old_leader" --candidate "$candidate" --force >/dev/null 2>&1; then
+    ko "$t" "switchover to $candidate failed"; fail_dump "$t" "$candidate" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  leader=$(wait_for_new_leader "$old_leader" 180 "$n1" "$n2" "$n3") || { ko "$t" "no leader after the switchover"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_pg_accepting "$leader" 120 || { ko "$t" "$leader not accepting after the switchover"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  local before after=0
+  before=$(psql_leader "$leader" -tAc "SELECT count(*) FROM cron_ticks" 2>/dev/null)
+  deadline=$(($(date +%s) + 60))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    after=$(psql_leader "$leader" -tAc "SELECT count(*) FROM cron_ticks" 2>/dev/null)
+    [ "${after:-0}" -gt "${before:-0}" ] && break
+    sleep 1
+  done
+  [ "${after:-0}" -gt "${before:-0}" ] || { ko "$t" "the job did not run on the new leader $leader ($before -> $after)"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  ok "$t"
+  note "job ran on $old_leader over the unix socket and kept running on $leader after the switchover ($before -> $after ticks)"
   teardown_scope "$scope"
 }
 
@@ -1915,7 +1985,7 @@ t_ha_mixed_image_preload() {
   deadline=$(($(date +%s) + 120)); found=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
     libs=$(docker exec -u postgres "$leader" psql -tAc "SHOW shared_preload_libraries" 2>/dev/null)
-    if [ "$libs" = "pg_stat_statements,pgaudit" ]; then found=1; break; fi
+    if [ "$libs" = "pg_stat_statements,pgaudit,pg_cron" ]; then found=1; break; fi
     sleep 3
   done
   [ "$found" = "1" ] || { ko "$t" "the new-image leader does not load pgaudit (SHOW: '$libs')"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
@@ -8743,6 +8813,7 @@ ALL_TESTS=(
   t_ha_replica_watcher_no_op
   t_ha_track_commit_timestamp_seeded
   t_ha_pgaudit_preloaded_by_image
+  t_ha_pg_cron_preloaded_by_image
   t_ha_postgis_on_replicas
   t_ha_mixed_image_preload
   t_ha_per_cluster_path_marker
