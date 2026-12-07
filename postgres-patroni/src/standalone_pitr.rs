@@ -1,18 +1,20 @@
 //! WAL archiving + backups for the image's STANDALONE mode (postgres-wrapper
-//! with `PATRONI_ENABLED` unset).
+//! with `PATRONI_ENABLED` unset), as the standalone Postgres image runs them.
 //!
-//! Standalone is where every HA cluster lands after "revert to standalone",
-//! and some services run this image standalone from the start. The platform
-//! keeps `WAL_ARCHIVE_*` set on those services and shows PITR as enabled, so
-//! standalone has to run the same archive stack Patroni mode runs:
-//!
-//! - [`prepare`], in the root supervisor before Postgres starts: screen and
-//!   translate the `WAL_ARCHIVE_*` contract, size the WAL budgets, render
+//! - [`prepare`], in the root supervisor before Postgres starts: screen the
+//!   `WAL_ARCHIVE_*` contract, size the WAL budgets, render
 //!   `/etc/pgbackrest/pgbackrest.conf`, resolve the per-cluster repo-path
-//!   marker, and build the `-c` flags that switch archiving on for this
-//!   postmaster. Command-line settings outrank both postgresql.conf and
-//!   postgresql.auto.conf, so the values a former Patroni leader left in
-//!   either are overridden consistently and nothing is persisted.
+//!   marker, and switch archiving on in the data directory itself:
+//!   `$PGDATA/conf.d/pgbackrest.conf`, included from postgresql.conf by
+//!   `include_dir = 'conf.d'`. In the data directory, not on the command
+//!   line, so archiving holds whatever the service's start command is, and
+//!   a volume moves between this image and postgres-ssl with the same file
+//!   in the same place. With `WAL_ARCHIVE_BUCKET` unset, the same step
+//!   removes what archiving left behind (that file, the backup state, the
+//!   spool), so `archive_mode` goes back to off.
+//! - [`initdb_hook`], run by docker-entrypoint right after a standalone
+//!   initdb (postgresql.conf does not exist before it): the same file, the
+//!   repo-path marker, or the invalid-bucket sentinel.
 //! - [`run_sidecar`], in a separate process running as `postgres`: stanza
 //!   bootstrap once the server is up and primary, then the backup watcher in
 //!   [`WatcherMode::Standalone`]. It is a separate process because the
@@ -22,17 +24,17 @@
 //! Every step is best-effort: a bad archive setting may cost the service its
 //! backups, never its database. Failures are logged and sent as telemetry,
 //! and the server boots exactly as it did before.
-//!
-//! With `WAL_ARCHIVE_BUCKET` unset nothing here runs.
 
 use crate::patroni::{spawn_backup_watcher_with_mode, WatcherMode};
 use crate::wal_archive::{
-    compute_volume_thresholds, parse_archive_timeout_secs, render_pgbackrest_conf,
-    spawn_bootstrap_stanza_create, translate_wal_env_to_pgbackrest, validate_wal_archive_bucket,
-    wal_archive_enabled, ARCHIVE_PUSH_COMMAND,
+    bucket_invalid_reason, compute_volume_thresholds, render_pgbackrest_conf,
+    spawn_bootstrap_stanza_create, translate_wal_env_to_pgbackrest, wal_archive_enabled,
+    ARCHIVE_PUSH_COMMAND,
 };
 use crate::{pgbackrest::derive_pgbackrest_repo_path, Telemetry, TelemetryEvent};
 use std::env;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -40,48 +42,81 @@ use tracing::{info, warn};
 /// argv[1] that turns postgres-wrapper into the standalone PITR sidecar.
 pub const SIDECAR_ARG: &str = "__standalone-pitr-sidecar";
 
-/// Outcome of [`prepare`]: what the supervisor adds to the postgres command
-/// line, and whether it starts the sidecar.
+/// argv[1] the initdb hook script runs postgres-wrapper with.
+pub const INITDB_HOOK_ARG: &str = "--standalone-initdb-hook";
+
+/// The archive settings file, relative to PGDATA.
+const ARCHIVE_CONF: &str = "conf.d/pgbackrest.conf";
+
+/// The sentinel the admin monitor reads for "PITR enabled but the bucket
+/// variable is junk", relative to PGDATA (where the standalone image keeps
+/// it).
+const INVALID_BUCKET_SENTINEL: &str = ".pgbackrest_invalid_bucket";
+
+/// Set for the initdb hook when the bucket was rejected before initdb, so
+/// the hook writes the sentinel into the new data directory.
+const INVALID_REASON_ENV: &str = "PGBACKREST_BUCKET_INVALID_REASON";
+
+/// Backup bookkeeping archiving leaves in PGDATA, removed when it is off.
+const ARCHIVE_STATE_FILES: [&str; 3] = [
+    ".pgbackrest_backup_state",
+    ".pgbackrest_gap_pending",
+    ".pgbackrest_stanza_create_timeout",
+];
+
+/// Outcome of [`prepare`]: whether the supervisor starts the sidecar.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct StandalonePitr {
-    /// Appended after the service's own postgres arguments.
-    pub extra_args: Vec<String>,
     /// Start [`run_sidecar`] beside the server.
     pub run_sidecar: bool,
 }
 
-/// Why [`plan_archive_args`] declined to wire archiving.
-#[derive(Debug, PartialEq, Eq)]
-pub enum NotWired {
-    /// The start command does not launch postgres through docker-entrypoint
-    /// (a custom command), so there is no postmaster to hand flags to.
-    NotAPostgresCommand,
-    /// `wal_level=minimal` is in effect. `archive_mode=on` would make the
-    /// postmaster refuse to start, so archiving stays off.
-    WalLevelMinimal,
-}
-
-/// The settings standalone mode forces for archiving, in order. Same values
-/// Patroni mode puts in its postgresql.parameters (see patroni/yaml.rs).
-fn archive_settings(archive_timeout_secs: i64) -> Vec<(&'static str, String)> {
-    vec![
-        ("archive_mode", "on".to_string()),
-        ("archive_command", ARCHIVE_PUSH_COMMAND.to_string()),
-        ("archive_timeout", archive_timeout_secs.to_string()),
-        // The PITR picker bounds its target by pg_last_committed_xact(),
-        // which needs commit timestamps (mirrors Patroni mode).
-        ("track_commit_timestamp", "on".to_string()),
-    ]
-}
-
-/// True when docker-entrypoint.sh would run these arguments as the postgres
-/// server: first argument `postgres`, or a leading option (the entrypoint
-/// prepends `postgres` itself).
-pub fn launches_postgres(args: &[String]) -> bool {
-    match args.first() {
-        Some(first) => first == "postgres" || first.starts_with('-'),
-        None => false,
+/// `archive_timeout` from `POSTGRES_ARCHIVE_TIMEOUT`: an integer with an
+/// optional ms/s/min/h/d unit, as postgresql.conf takes it; anything else
+/// is 60 (a bad value must not stop the server from reading its config).
+pub fn archive_timeout_setting(raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "60".to_string();
+    };
+    let digits = raw.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = &raw[digits.len()..];
+    let valid = !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && ["", "ms", "s", "min", "h", "d"].contains(&unit);
+    if valid {
+        raw.to_string()
+    } else {
+        warn!(
+            value = raw,
+            "pgbackrest: POSTGRES_ARCHIVE_TIMEOUT is not a valid archive_timeout (integer with optional ms/s/min/h/d unit); using 60"
+        );
+        "60".to_string()
     }
+}
+
+/// The body of `$PGDATA/conf.d/pgbackrest.conf`. Same values Patroni mode
+/// puts in its postgresql.parameters (see patroni/yaml.rs).
+pub fn archive_conf_body(archive_timeout: &str) -> String {
+    format!(
+        "archive_mode = 'on'\n\
+         archive_command = '{ARCHIVE_PUSH_COMMAND}'\n\
+         archive_timeout = '{archive_timeout}'\n\
+         track_commit_timestamp = 'on'\n"
+    )
+}
+
+/// Whether postgresql.conf already includes conf.d.
+pub fn includes_conf_d(postgresql_conf: &str) -> bool {
+    postgresql_conf.lines().any(|line| {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("include_dir") else {
+            return false;
+        };
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            return false;
+        };
+        value.trim().trim_matches(['\'', '"']) == "conf.d"
+    })
 }
 
 /// Normalize a GUC name the way the server does: case-insensitive, and
@@ -130,7 +165,7 @@ fn wal_level_in_conf(contents: &str) -> Option<String> {
 /// The `wal_level` the postmaster will run with, by the server's own
 /// precedence: command line over postgresql.auto.conf over postgresql.conf.
 /// `None` means none of them sets it (the server default, `replica`).
-fn effective_wal_level(args: &[String], conf: &str, auto_conf: &str) -> Option<String> {
+pub fn effective_wal_level(args: &[String], conf: &str, auto_conf: &str) -> Option<String> {
     settings_in_args(args)
         .into_iter()
         .rev()
@@ -138,39 +173,6 @@ fn effective_wal_level(args: &[String], conf: &str, auto_conf: &str) -> Option<S
         .map(|(_, v)| v.trim_matches(['\'', '"']).to_ascii_lowercase())
         .or_else(|| wal_level_in_conf(auto_conf))
         .or_else(|| wal_level_in_conf(conf))
-}
-
-/// Decide the `-c` flags that switch archiving on for this postmaster.
-///
-/// A setting the service already passes on its own start command is left to
-/// the service (its own value wins, as it always has); every other setting
-/// is appended. `conf` / `auto_conf` are the contents of postgresql.conf and
-/// postgresql.auto.conf (empty on a fresh volume).
-pub fn plan_archive_args(
-    args: &[String],
-    conf: &str,
-    auto_conf: &str,
-    archive_timeout_secs: i64,
-) -> Result<Vec<String>, NotWired> {
-    if !launches_postgres(args) {
-        return Err(NotWired::NotAPostgresCommand);
-    }
-    if effective_wal_level(args, conf, auto_conf).as_deref() == Some("minimal") {
-        return Err(NotWired::WalLevelMinimal);
-    }
-    let customer_set: Vec<String> = settings_in_args(args)
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    let mut extra = Vec::new();
-    for (name, value) in archive_settings(archive_timeout_secs) {
-        if customer_set.iter().any(|n| n == name) {
-            continue;
-        }
-        extra.push("-c".to_string());
-        extra.push(format!("{name}={value}"));
-    }
-    Ok(extra)
 }
 
 fn report(telemetry: &Telemetry, error: String) {
@@ -183,8 +185,8 @@ fn report(telemetry: &Telemetry, error: String) {
 }
 
 /// Hand a file the supervisor (root) wrote to the `postgres` user, which is
-/// who runs `archive_command`, the sidecar, and the admin probes that read
-/// these files. No-op when not root or the file is absent.
+/// who runs `archive_command`, the sidecar, and the server that reads
+/// conf.d. No-op when not root or the file is absent.
 fn chown_to_postgres(path: &str) {
     if !nix::unistd::geteuid().is_root() || !Path::new(path).exists() {
         return;
@@ -205,6 +207,196 @@ fn chown_to_postgres(path: &str) {
     }
 }
 
+fn mkdir_for_postgres(path: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750))?;
+    chown_to_postgres(path);
+    Ok(())
+}
+
+/// Write `contents` to `path` through a temporary file and a rename, fsynced:
+/// a snapshot of the volume must see the old file or the new one.
+fn write_for_postgres(path: &str, contents: &str, mode: u32) -> std::io::Result<()> {
+    let tmp = format!("{path}.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    chown_to_postgres(&tmp);
+    std::fs::rename(&tmp, path)
+}
+
+/// Switch archiving on in the data directory: `include_dir = 'conf.d'` in
+/// postgresql.conf (appended once, fsynced), the settings file, and the
+/// spool directory.
+pub fn write_archive_conf(pgdata: &str) -> std::io::Result<()> {
+    let conf_path = format!("{pgdata}/postgresql.conf");
+    let conf = std::fs::read_to_string(&conf_path)?;
+    if !includes_conf_d(&conf) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&conf_path)?;
+        let sep = if conf.is_empty() || conf.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        f.write_all(format!("{sep}include_dir = 'conf.d'\n").as_bytes())?;
+        f.sync_all()?;
+        info!("pgbackrest: enabled include_dir 'conf.d' in postgresql.conf");
+    }
+    mkdir_for_postgres(&format!("{pgdata}/conf.d"))?;
+    let timeout = archive_timeout_setting(env::var("POSTGRES_ARCHIVE_TIMEOUT").ok().as_deref());
+    write_for_postgres(
+        &format!("{pgdata}/{ARCHIVE_CONF}"),
+        &archive_conf_body(&timeout),
+        0o640,
+    )?;
+    mkdir_for_postgres(&format!("{pgdata}/pgbackrest-spool"))?;
+    info!("pgbackrest: wrote {pgdata}/{ARCHIVE_CONF}");
+    Ok(())
+}
+
+fn write_invalid_bucket_sentinel(pgdata: &str, reason: &str) {
+    let path = format!("{pgdata}/{INVALID_BUCKET_SENTINEL}");
+    match write_for_postgres(&path, &format!("{reason}\n"), 0o640) {
+        Ok(()) => info!(reason, "pgbackrest: wrote invalid-bucket sentinel"),
+        Err(e) => {
+            warn!(path, error = %e, "pgbackrest: failed to write the invalid-bucket sentinel")
+        }
+    }
+}
+
+fn remove_if_present(path: &str) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            warn!(path, error = %e, "pgbackrest: could not remove a file archiving left behind");
+            false
+        }
+    }
+}
+
+/// Archiving is off this boot: remove what it left in the data directory
+/// so `archive_mode` goes back to off and a later re-enable starts clean.
+/// The pgBackRest config and the spool stay while a restore source is
+/// still configured. Files of the operator's own in conf.d are not touched.
+pub fn clear_archive_state(pgdata: &str) {
+    let mut removed = remove_if_present(&format!("{pgdata}/{ARCHIVE_CONF}"));
+    for name in ARCHIVE_STATE_FILES {
+        removed |= remove_if_present(&format!("{pgdata}/{name}"));
+    }
+    let restore_configured = env::var("WAL_RECOVER_FROM_BUCKET")
+        .ok()
+        .is_some_and(|v| !v.is_empty());
+    if !restore_configured {
+        removed |= remove_if_present("/etc/pgbackrest/pgbackrest.conf");
+        let spool = format!("{pgdata}/pgbackrest-spool");
+        if Path::new(&spool).exists() {
+            match std::fs::remove_dir_all(&spool) {
+                Ok(()) => removed = true,
+                Err(e) => warn!(spool, error = %e, "pgbackrest: could not remove the spool"),
+            }
+        }
+    }
+    if removed {
+        info!("pgbackrest: cleared stale archive/recovery state for the disabled role(s)");
+    }
+}
+
+/// The repository settings standalone mode adds to pgbackrest.conf's
+/// `[global]`, from the translated `PGBACKREST_REPO1_*` variables.
+///
+/// Patroni mode keeps them in its processes' environment only. Standalone
+/// writes them into the file, as the standalone image always has, so
+/// `pgbackrest` run from a shell in the container (an operator's
+/// `docker exec`, `railway ssh`) reaches the repository with no setup. The
+/// file is the container's, not the volume's, and readable by postgres only.
+/// `repo1-path` is the configured base path; the per-cluster path is the
+/// marker's, which every helper passes itself.
+pub fn repo_settings_lines(get: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    for (option, var) in [
+        ("repo1-s3-bucket", "PGBACKREST_REPO1_S3_BUCKET"),
+        ("repo1-s3-key", "PGBACKREST_REPO1_S3_KEY"),
+        ("repo1-s3-key-secret", "PGBACKREST_REPO1_S3_KEY_SECRET"),
+        ("repo1-s3-region", "PGBACKREST_REPO1_S3_REGION"),
+        ("repo1-s3-endpoint", "PGBACKREST_REPO1_S3_ENDPOINT"),
+    ] {
+        if let Some(v) = get(var).filter(|v| !v.is_empty() && !v.contains(['\n', '\r'])) {
+            out.push_str(&format!("{option}={v}\n"));
+        }
+    }
+    let uri_style = get("PGBACKREST_REPO1_S3_URI_STYLE")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "path".to_string());
+    out.push_str(&format!("repo1-s3-uri-style={uri_style}\n"));
+    let base = get("WAL_ARCHIVE_PATH")
+        .filter(|v| crate::pgbackrest::repo_path_is_usable(v))
+        .unwrap_or_else(|| "/pgbackrest".to_string());
+    out.push_str(&format!("repo1-path={base}\n"));
+    out
+}
+
+fn add_repo_settings(conf_path: &str) -> std::io::Result<()> {
+    let conf = std::fs::read_to_string(conf_path)?;
+    let lines = repo_settings_lines(|var| env::var(var).ok());
+    let updated = conf.replacen("repo1-type=s3\n", &format!("repo1-type=s3\n{lines}"), 1);
+    write_for_postgres(conf_path, &updated, 0o640)
+}
+
+/// Screen `WAL_ARCHIVE_BUCKET`. A value that cannot name a bucket turns
+/// archiving off for this boot: the `WAL_ARCHIVE_*` variables are unset so
+/// nothing downstream uses them, and the sentinel records why. Returns
+/// whether archiving can go ahead.
+fn screen_bucket(pgdata: &str, volume_root: &str) -> bool {
+    let sentinel = format!("{pgdata}/{INVALID_BUCKET_SENTINEL}");
+    // Patroni mode keeps its sentinel at the volume root; a reverted
+    // cluster's is stale here either way.
+    if volume_root.trim_end_matches('/') != pgdata.trim_end_matches('/') {
+        remove_if_present(&format!("{volume_root}/{INVALID_BUCKET_SENTINEL}"));
+    }
+    let Some(val) = env::var("WAL_ARCHIVE_BUCKET")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        remove_if_present(&sentinel);
+        return false;
+    };
+    let allow_uuid = env::var("WAL_ARCHIVE_BUCKET_ALLOW_UUID").ok().as_deref() == Some("1");
+    let Some(reason) = bucket_invalid_reason(&val, allow_uuid) else {
+        remove_if_present(&sentinel);
+        return true;
+    };
+    if reason == "uuid-shape" {
+        warn!(
+            "pgbackrest: WAL archiving is off this boot: WAL_ARCHIVE_BUCKET=\"{val}\" doesn't resolve to a bucket name (uuid-shape). Disable and re-enable point-in-time recovery, or contact support. If this UUID really is your bucket's name, set WAL_ARCHIVE_BUCKET_ALLOW_UUID=1 and redeploy."
+        );
+    } else {
+        warn!(
+            "pgbackrest: WAL archiving is off this boot: WAL_ARCHIVE_BUCKET=\"{val}\" doesn't resolve to a bucket name ({reason}). Disable and re-enable point-in-time recovery, or contact support."
+        );
+    }
+    // Before initdb the sentinel cannot go into PGDATA (docker-entrypoint
+    // skips initdb on a non-empty directory): the initdb hook writes it.
+    if Path::new(&format!("{pgdata}/PG_VERSION")).exists() {
+        write_invalid_bucket_sentinel(pgdata, reason);
+    } else {
+        env::set_var(INVALID_REASON_ENV, reason);
+    }
+    for key in [
+        "WAL_ARCHIVE_BUCKET",
+        "WAL_ARCHIVE_KEY",
+        "WAL_ARCHIVE_SECRET",
+        "WAL_ARCHIVE_REGION",
+        "WAL_ARCHIVE_ENDPOINT",
+    ] {
+        env::remove_var(key);
+    }
+    false
+}
+
 /// Standalone archive setup, run by the supervisor before it starts
 /// Postgres. `args` is the service's postgres argument list. Never fails:
 /// every problem is logged + reported and leaves archiving off.
@@ -214,46 +406,34 @@ pub fn prepare(
     args: &[String],
     telemetry: &Telemetry,
 ) -> StandalonePitr {
-    if !wal_archive_enabled() {
-        return StandalonePitr::default();
-    }
-
-    // Same screen Patroni mode runs; a junk bucket unsets WAL_ARCHIVE_* and
-    // drops the sentinel the admin monitor reads.
-    validate_wal_archive_bucket(volume_root);
-    chown_to_postgres(&format!("{volume_root}/.pgbackrest_invalid_bucket"));
-    if !wal_archive_enabled() {
+    let initialized = Path::new(&format!("{pgdata}/PG_VERSION")).exists();
+    if !screen_bucket(pgdata, volume_root) || !wal_archive_enabled() {
+        if initialized {
+            clear_archive_state(pgdata);
+        }
         return StandalonePitr::default();
     }
 
     let read = |name: &str| std::fs::read_to_string(format!("{pgdata}/{name}")).unwrap_or_default();
-    let timeout = parse_archive_timeout_secs(env::var("POSTGRES_ARCHIVE_TIMEOUT").ok().as_deref());
-    let extra_args = match plan_archive_args(
+    if effective_wal_level(
         args,
         &read("postgresql.conf"),
         &read("postgresql.auto.conf"),
-        timeout,
-    ) {
-        Ok(extra) => extra,
-        Err(NotWired::NotAPostgresCommand) => {
-            report(
-                telemetry,
-                "WAL_ARCHIVE_BUCKET is set but the start command does not launch postgres; \
-                 archiving stays off"
-                    .to_string(),
-            );
-            return StandalonePitr::default();
+    )
+    .as_deref()
+        == Some("minimal")
+    {
+        report(
+            telemetry,
+            "WAL_ARCHIVE_BUCKET is set but wal_level=minimal is in effect, which cannot \
+             archive; archiving stays off (set wal_level to replica or logical to enable it)"
+                .to_string(),
+        );
+        if initialized {
+            clear_archive_state(pgdata);
         }
-        Err(NotWired::WalLevelMinimal) => {
-            report(
-                telemetry,
-                "WAL_ARCHIVE_BUCKET is set but wal_level=minimal is in effect, which cannot \
-                 archive; archiving stays off (set wal_level to replica or logical to enable it)"
-                    .to_string(),
-            );
-            return StandalonePitr::default();
-        }
-    };
+        return StandalonePitr::default();
+    }
 
     translate_wal_env_to_pgbackrest();
 
@@ -275,12 +455,18 @@ pub fn prepare(
         );
         return StandalonePitr::default();
     }
-    chown_to_postgres("/etc/pgbackrest/pgbackrest.conf");
+    if let Err(e) = add_repo_settings("/etc/pgbackrest/pgbackrest.conf") {
+        report(
+            telemetry,
+            format!("writing the repository settings failed: {e}"),
+        );
+        return StandalonePitr::default();
+    }
 
     // Per-cluster repo path: an existing marker wins (a reverted leader
     // keeps archiving where it always has), otherwise cluster-<sysid>. On a
-    // fresh volume pg_control appears only after initdb; the sidecar's
-    // stanza bootstrap writes the marker then.
+    // fresh volume pg_control appears only after initdb; the initdb hook
+    // writes the marker then.
     if Path::new(&format!("{pgdata}/global/pg_control")).exists() {
         let repo_path = derive_pgbackrest_repo_path(pgdata);
         chown_to_postgres(&format!("{pgdata}/.pgbackrest_repo_path"));
@@ -288,14 +474,40 @@ pub fn prepare(
         info!(repo_path = %repo_path, "standalone PITR: using per-cluster repo1-path");
     }
 
-    info!(
-        args = ?extra_args,
-        "standalone PITR: archiving enabled for this server"
-    );
-    StandalonePitr {
-        extra_args,
-        run_sidecar: true,
+    // On a fresh volume postgresql.conf is initdb's to create; the initdb
+    // hook writes the archive settings right after it.
+    if Path::new(&format!("{pgdata}/postgresql.conf")).exists() {
+        if let Err(e) = write_archive_conf(pgdata) {
+            report(
+                telemetry,
+                format!("writing the archive settings failed: {e}"),
+            );
+            return StandalonePitr::default();
+        }
     }
+
+    info!("standalone PITR: archiving enabled for this server");
+    StandalonePitr { run_sidecar: true }
+}
+
+/// Run by docker-entrypoint (as `postgres`) right after a standalone initdb,
+/// through the initdb hook script: the archive settings and the repo-path
+/// marker for the new data directory, or the invalid-bucket sentinel when
+/// the supervisor rejected the bucket before initdb.
+pub fn initdb_hook(pgdata: &str) -> anyhow::Result<()> {
+    if !wal_archive_enabled() {
+        if let Some(reason) = env::var(INVALID_REASON_ENV).ok().filter(|r| !r.is_empty()) {
+            write_invalid_bucket_sentinel(pgdata, &reason);
+        }
+        return Ok(());
+    }
+    write_archive_conf(pgdata)?;
+    info!("pgbackrest: archive config written to {pgdata}/{ARCHIVE_CONF} during initdb");
+    if Path::new(&format!("{pgdata}/global/pg_control")).exists() {
+        let repo_path = derive_pgbackrest_repo_path(pgdata);
+        info!(repo_path = %repo_path, "pgbackrest: per-cluster repo path");
+    }
+    Ok(())
 }
 
 /// Body of the sidecar process: stanza bootstrap once the server is up and
@@ -314,145 +526,116 @@ pub async fn run_sidecar(pgdata: String) {
 mod tests {
     use super::*;
 
-    fn args(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
-    const DEFAULT_CMD: &[&str] = &["postgres", "-p", "5432", "-c", "listen_addresses=*"];
-
     #[test]
-    fn default_start_command_gets_the_full_archive_set() {
-        let extra = plan_archive_args(&args(DEFAULT_CMD), "", "", 60).unwrap();
-        assert_eq!(
-            extra,
-            args(&[
-                "-c",
-                "archive_mode=on",
-                "-c",
-                "archive_command=/usr/local/bin/pgbackrest-archive-push-wrapper.sh %p",
-                "-c",
-                "archive_timeout=60",
-                "-c",
-                "track_commit_timestamp=on",
-            ])
-        );
+    fn archive_conf_switches_archiving_on_through_the_shared_wrapper() {
+        let body = archive_conf_body("60");
+        assert!(body.contains("archive_mode = 'on'\n"));
+        assert!(body.contains(&format!("archive_command = '{ARCHIVE_PUSH_COMMAND}'\n")));
+        assert!(body.contains("archive_timeout = '60'\n"));
+        assert!(body.contains("track_commit_timestamp = 'on'\n"));
     }
 
     #[test]
-    fn archive_command_is_the_same_wrapper_patroni_mode_installs() {
-        assert_eq!(
-            ARCHIVE_PUSH_COMMAND,
-            "/usr/local/bin/pgbackrest-archive-push-wrapper.sh %p"
-        );
+    fn archive_timeout_takes_postgres_units_and_falls_back_to_60() {
+        for ok in ["60", "120s", "5min", "500ms", "1h", "1d"] {
+            assert_eq!(archive_timeout_setting(Some(ok)), ok);
+        }
+        for bad in ["", "abc", "10 s", "1w", "-5", "s"] {
+            assert_eq!(archive_timeout_setting(Some(bad)), "60", "{bad:?}");
+        }
+        assert_eq!(archive_timeout_setting(None), "60");
     }
 
     #[test]
-    fn patroni_written_values_in_the_conf_files_do_not_suppress_the_flags() {
-        // A reverted leader's postgresql.conf / auto.conf already carry the
-        // archive settings (possibly stale). The flags still go on the
-        // command line so the running values are exactly ours.
-        let conf = "archive_mode = 'on'\narchive_command = '/usr/local/bin/pgbackrest-archive-push-wrapper.sh %p'\n";
-        let auto = "archive_timeout = '600'\n";
-        let extra = plan_archive_args(&args(DEFAULT_CMD), conf, auto, 60).unwrap();
-        assert!(extra.contains(&"archive_mode=on".to_string()));
-        assert!(extra.contains(&"archive_timeout=60".to_string()));
+    fn include_dir_conf_d_is_recognized_in_its_spellings() {
+        assert!(includes_conf_d("include_dir = 'conf.d'\n"));
+        assert!(includes_conf_d("x = 1\n  include_dir='conf.d'\n"));
+        assert!(includes_conf_d("include_dir = \"conf.d\"\n"));
+        assert!(!includes_conf_d("#include_dir = 'conf.d'\n"));
+        assert!(!includes_conf_d("include_dir = 'other.d'\n"));
+        assert!(!includes_conf_d(""));
     }
 
     #[test]
-    fn archive_timeout_follows_the_configured_value() {
-        let extra = plan_archive_args(&args(DEFAULT_CMD), "", "", 300).unwrap();
-        assert!(extra.contains(&"archive_timeout=300".to_string()));
+    fn write_archive_conf_appends_include_dir_once_and_writes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("postgresql.conf"), "port = 5432").unwrap();
+        write_archive_conf(d).unwrap();
+        write_archive_conf(d).unwrap();
+        let conf = std::fs::read_to_string(dir.path().join("postgresql.conf")).unwrap();
+        assert_eq!(conf.matches("include_dir = 'conf.d'").count(), 1);
+        assert!(conf.starts_with("port = 5432\ninclude_dir"));
+        let archive = std::fs::read_to_string(dir.path().join(ARCHIVE_CONF)).unwrap();
+        assert!(archive.contains("archive_mode = 'on'"));
+        assert!(dir.path().join("pgbackrest-spool").is_dir());
     }
 
     #[test]
-    fn a_setting_on_the_services_own_start_command_is_left_alone() {
-        for cmd in [
-            &["postgres", "-c", "archive_timeout=900"][..],
-            &["postgres", "-carchive_timeout=900"][..],
-            &["postgres", "--archive-timeout=900"][..],
-            &["postgres", "-c", "ARCHIVE_TIMEOUT=900"][..],
-        ] {
-            let extra = plan_archive_args(&args(cmd), "", "", 60).unwrap();
-            assert!(
-                !extra.iter().any(|a| a.starts_with("archive_timeout=")),
-                "{cmd:?} -> {extra:?}"
-            );
-            assert!(extra.contains(&"archive_mode=on".to_string()), "{cmd:?}");
+    fn clearing_archive_state_keeps_the_operators_own_conf_d_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        std::fs::create_dir_all(dir.path().join("conf.d")).unwrap();
+        std::fs::write(dir.path().join(ARCHIVE_CONF), "archive_mode = 'on'\n").unwrap();
+        std::fs::write(dir.path().join("conf.d/user.conf"), "# user\n").unwrap();
+        for name in ARCHIVE_STATE_FILES {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+        clear_archive_state(d);
+        assert!(!dir.path().join(ARCHIVE_CONF).exists());
+        assert!(dir.path().join("conf.d/user.conf").exists());
+        for name in ARCHIVE_STATE_FILES {
+            assert!(!dir.path().join(name).exists(), "{name}");
         }
     }
 
     #[test]
-    fn leading_option_counts_as_a_postgres_command() {
-        // docker-entrypoint prepends `postgres` when the first arg is an option.
-        assert!(launches_postgres(&args(&["-c", "max_connections=200"])));
-        assert!(plan_archive_args(&args(&["-c", "max_connections=200"]), "", "", 60).is_ok());
-    }
-
-    #[test]
-    fn a_custom_non_postgres_command_is_not_wired() {
-        assert_eq!(
-            plan_archive_args(&args(&["bash", "-c", "sleep infinity"]), "", "", 60),
-            Err(NotWired::NotAPostgresCommand)
-        );
-        assert_eq!(
-            plan_archive_args(&[], "", "", 60),
-            Err(NotWired::NotAPostgresCommand)
-        );
-    }
-
-    #[test]
-    fn wal_level_minimal_anywhere_in_effect_skips_wiring_so_the_boot_cannot_fail() {
-        assert_eq!(
-            plan_archive_args(&args(DEFAULT_CMD), "wal_level = minimal\n", "", 60),
-            Err(NotWired::WalLevelMinimal)
-        );
-        assert_eq!(
-            plan_archive_args(&args(DEFAULT_CMD), "", "wal_level = 'minimal'\n", 60),
-            Err(NotWired::WalLevelMinimal)
-        );
-        let cmd = args(&["postgres", "-c", "wal_level=minimal"]);
-        assert_eq!(
-            plan_archive_args(&cmd, "", "", 60),
-            Err(NotWired::WalLevelMinimal)
-        );
+    fn repo_settings_carry_the_repository_and_skip_what_is_unset() {
+        let vars = |var: &str| {
+            match var {
+                "PGBACKREST_REPO1_S3_BUCKET" => Some("bkt"),
+                "PGBACKREST_REPO1_S3_KEY" => Some("k"),
+                "PGBACKREST_REPO1_S3_KEY_SECRET" => Some("s"),
+                "PGBACKREST_REPO1_S3_ENDPOINT" => Some("http://minio:9000"),
+                "PGBACKREST_REPO1_S3_REGION" => Some(""),
+                "WAL_ARCHIVE_PATH" => Some("relative/bad"),
+                _ => None,
+            }
+            .map(str::to_string)
+        };
+        let lines = repo_settings_lines(vars);
+        assert!(lines.contains("repo1-s3-bucket=bkt\n"));
+        assert!(lines.contains("repo1-s3-key=k\n"));
+        assert!(lines.contains("repo1-s3-key-secret=s\n"));
+        assert!(lines.contains("repo1-s3-endpoint=http://minio:9000\n"));
+        assert!(!lines.contains("repo1-s3-region"));
+        assert!(lines.contains("repo1-s3-uri-style=path\n"));
+        assert!(lines.contains("repo1-path=/pgbackrest\n"));
     }
 
     #[test]
     fn wal_level_precedence_is_command_line_then_auto_conf_then_conf() {
-        // auto.conf raises a minimal postgresql.conf → wired.
-        assert!(plan_archive_args(
-            &args(DEFAULT_CMD),
-            "wal_level = minimal\n",
-            "wal_level = 'replica'\n",
-            60
-        )
-        .is_ok());
-        // Command line raises a minimal auto.conf → wired.
-        let cmd = args(&["postgres", "-c", "wal_level=logical"]);
-        assert!(plan_archive_args(&cmd, "", "wal_level = 'minimal'\n", 60).is_ok());
-        // Commented-out and later-overridden lines behave like the server.
-        assert!(plan_archive_args(
-            &args(DEFAULT_CMD),
-            "#wal_level = minimal\nwal_level = minimal # old\nwal_level = replica\n",
-            "",
-            60
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn archive_bucket_unset_changes_nothing() {
-        // Serialized with nothing else touching WAL_ARCHIVE_BUCKET in this
-        // test binary; prepare() must return before reading any file.
-        let prev = env::var("WAL_ARCHIVE_BUCKET").ok();
-        env::remove_var("WAL_ARCHIVE_BUCKET");
-        let dir = tempfile::tempdir().unwrap();
-        let d = dir.path().to_str().unwrap();
-        let out = prepare(d, d, &args(DEFAULT_CMD), &Telemetry::from_env("test"));
-        assert_eq!(out, StandalonePitr::default());
-        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
-        if let Some(v) = prev {
-            env::set_var("WAL_ARCHIVE_BUCKET", v);
-        }
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            effective_wal_level(
+                &args(&["postgres", "-c", "wal_level=minimal"]),
+                "wal_level = replica",
+                ""
+            ),
+            Some("minimal".into())
+        );
+        assert_eq!(
+            effective_wal_level(
+                &args(&["postgres"]),
+                "wal_level = replica",
+                "wal_level = 'minimal'"
+            ),
+            Some("minimal".into())
+        );
+        assert_eq!(
+            effective_wal_level(&args(&["postgres"]), "wal_level = logical # x", ""),
+            Some("logical".into())
+        );
+        assert_eq!(effective_wal_level(&args(&["postgres"]), "", ""), None);
     }
 }

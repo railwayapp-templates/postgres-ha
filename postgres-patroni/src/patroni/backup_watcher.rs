@@ -3213,7 +3213,7 @@ async fn run_backup(
         Action::Diff => "diff",
         Action::None { .. } => return false,
     };
-    info!(backup_type = %backup_type, "pgbackrest-watcher: running backup");
+    info!(backup_type = %backup_type, "pgbackrest-watcher: running pgbackrest backup --type={backup_type}");
 
     // --no-expire-auto: pgBackRest's default (expire-auto=y) runs the
     // post-backup retention expire as part of this same command, so a
@@ -3287,7 +3287,7 @@ async fn run_backup(
                 }
                 _ => {}
             }
-            info!(backup_type = %backup_type, "pgbackrest-watcher: backup completed");
+            info!(backup_type = %backup_type, "pgbackrest-watcher: backup --type={backup_type} completed");
 
             // Retention is best-effort and deliberately decoupled from
             // backup success (see --no-expire-auto above): a failure here
@@ -3330,7 +3330,7 @@ async fn run_backup(
                     &now_epoch().to_string(),
                 );
             }
-            warn!(status = ?s, backup_type = %backup_type, "pgbackrest-watcher: backup failed (will retry next poll)");
+            warn!(status = ?s, backup_type = %backup_type, "pgbackrest-watcher: backup --type={backup_type} failed (will retry next poll)");
             false
         }
         Err(e) => {

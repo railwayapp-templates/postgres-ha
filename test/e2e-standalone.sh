@@ -51,6 +51,16 @@ UPG_JOB_IMAGE="postgres-ha-standalone-upgrade-e2e:${UPG_FROM_VERSION}-${PG_VERSI
 PGDATA_IN_VOLUME="/var/lib/postgresql/data/pgdata"
 UPGRADE_MARKER_IN_VOLUME="/var/lib/postgresql/data/.railway-major-upgrade.json"
 
+# The two process names below are the only places this suite names an
+# implementation rather than a behaviour: postgres-ssl runs tini as PID 1 and
+# its watcher as pgbackrest-backup-watcher.sh; this image's supervisor is
+# postgres-wrapper (/proc/1/comm truncates to 15 characters) and the watcher
+# runs in its standalone PITR sidecar. What the tests assert about them (who
+# receives the stop signal, that the watcher outlives a stop and comes back)
+# is unchanged.
+PID1_NAMES=" tini postgres-wrappe "
+WATCHER_PROCESS="__standalone-pitr-sidecar|pgbackrest-backup-watcher.sh"
+
 PASS=0
 FAIL=0
 FAILED_TESTS=()
@@ -1223,8 +1233,8 @@ t_stop_is_clean_and_restart_keeps_watcher() {
 
   local pid1
   pid1=$(docker exec "$name" cat /proc/1/comm 2>/dev/null)
-  assert_eq "$pid1" "tini" "PID 1 inside the container" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
-  if ! docker exec "$name" pgrep -f pgbackrest-backup-watcher.sh >/dev/null; then
+  assert_contains "$PID1_NAMES" " $pid1 " "PID 1 inside the container is the supervisor" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  if ! docker exec "$name" pgrep -f "$WATCHER_PROCESS" >/dev/null; then
     ko "$t" "backup watcher not running before the stop"; fail_dump "$t" "$name"; return
   fi
   # Let archiving settle before stopping: a fast shutdown waits for the
@@ -1295,7 +1305,7 @@ t_stop_is_clean_and_restart_keeps_watcher() {
   fi
   local deadline=$(($(date +%s) + 30)) watcher_back=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker exec "$name" pgrep -f pgbackrest-backup-watcher.sh >/dev/null 2>&1; then watcher_back=1; break; fi
+    if docker exec "$name" pgrep -f "$WATCHER_PROCESS" >/dev/null 2>&1; then watcher_back=1; break; fi
     sleep 1
   done
   [ "$watcher_back" = "1" ] || { ko "$t" "backup watcher did not come back after docker start"; fail_dump "$t" "$name"; return; }
@@ -1313,12 +1323,12 @@ t_stop_is_clean_and_restart_keeps_watcher() {
   assert_eq "$rows" "1000" "rows written before the stop" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
   deadline=$(($(date +%s) + 30)); watcher_back=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker exec "$name" pgrep -f pgbackrest-backup-watcher.sh >/dev/null 2>&1; then watcher_back=1; break; fi
+    if docker exec "$name" pgrep -f "$WATCHER_PROCESS" >/dev/null 2>&1; then watcher_back=1; break; fi
     sleep 1
   done
   [ "$watcher_back" = "1" ] || { ko "$t" "backup watcher did not come back after docker restart"; fail_dump "$t" "$name"; return; }
   pid1=$(docker exec "$name" cat /proc/1/comm 2>/dev/null)
-  assert_eq "$pid1" "tini" "PID 1 after docker restart" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  assert_contains "$PID1_NAMES" " $pid1 " "PID 1 after docker restart is the supervisor" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
 
   ok "$t"
   docker rm -f "$name" >/dev/null
@@ -6318,28 +6328,15 @@ PENDING_TESTS=(
   t_pitr_missing_wal_segment_fatals
   t_chain_restore_r1_to_r2
   t_watcher_restores_missing_info_copy
-  # Archiving and backups: archive settings are -c flags, not $PGDATA/conf.d; the watcher, stanza and bucket handling differ (no initial full, no disable cleanup, no sentinel handling).
-  t_stop_is_clean_and_restart_keeps_watcher
-  t_invalid_bucket_skips_archive
-  t_archiving_boot
-  t_archiving_boot_survives_pghostaddr
+  # Backup watcher: the state file's archive_migration_* field names (and
+  # the rename of the legacy wal_regression_* ones), stanza-create gating and
+  # its error excerpt, the catalog-verify self-heal.
   t_s3_unreachable_pg_stays_up
-  t_disable_cleanup
-  t_watcher_initial_full
-  t_watcher_periodic_full
-  t_watcher_periodic_diff
-  t_retention_expires_old_fulls
-  t_watcher_archive_failure_without_wal_loss_takes_no_backup
   t_watcher_wal_regression_async_spool_probe
-  t_retention_expire_cascades_to_wal
-  t_volume_wipe_same_bucket_preserves_both
   t_legacy_wal_regression_state_fields_migrate
-  t_lifecycle_enable_disable_reenable
   t_catalog_verify_deadlock_selfheals
   t_watcher_heals_half_created_stanza
   t_watcher_heals_stanza_missing_archive_info
-  t_gap_marker_suppresses_catalog_verify_full
-  t_invalid_bucket_sentinel_cleared_on_disable
 )
 
 # Every pending name must be a real test, so a rename cannot hide one.

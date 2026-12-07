@@ -699,8 +699,8 @@ wait_for_stanza_create() {
 }
 
 # Wait for the watcher to log a successful backup of the given type on
-# the leader. Format from the Rust runner: `backup_type="full"
-# pgbackrest-watcher: backup completed`.
+# the leader: `pgbackrest-watcher: backup --type=full completed`, the
+# wording the standalone image's watcher has always used.
 _strip_ansi() { sed -E $'s/\x1b\\[[0-9;]*[a-zA-Z]//g'; }
 
 # Heredoc-friendly preamble that re-derives PGBACKREST_REPO1_*
@@ -725,17 +725,14 @@ unset PGHOST PGPORT
 PRE
 }
 
-# Count "pgbackrest-watcher: backup completed" lines of a given type.
-# tracing emits the message first then the structured field
-# (backup_type=...) and styles the field with ANSI escapes by default,
-# so naive `grep "field=value.*message"` loses the line. Strip ANSI
-# first, then match the two substrings independently.
+# Count "pgbackrest-watcher: backup --type=<type> completed" lines.
+# tracing styles structured fields with ANSI escapes by default; strip them
+# first so the match sees plain text.
 count_watcher_backup_logs() {
   local container="$1" want_type="$2"
   docker logs "$container" 2>&1 \
     | _strip_ansi \
-    | grep "pgbackrest-watcher: backup completed" \
-    | grep -cE "backup_type=\"?${want_type}\"?" \
+    | grep -cE "pgbackrest-watcher: backup --type=${want_type} completed" \
     || true
 }
 
@@ -1642,7 +1639,7 @@ t_ha_replica_watcher_no_op() {
   for n in "$n1" "$n2" "$n3"; do
     if [ "$n" = "$leader" ]; then continue; fi
     local b
-    b=$(docker logs "$n" 2>&1 | grep -c "pgbackrest-watcher: backup completed" || true)
+    b=$(docker logs "$n" 2>&1 | grep -cE "pgbackrest-watcher: backup --type=[a-z]+ completed" || true)
     if [ "$b" -gt 0 ]; then
       ko t_ha_replica_watcher_no_op "replica $n logged backup completed (count=$b); should be leader-only"
       fail_dump t_ha_replica_watcher_no_op "$n"
@@ -4945,7 +4942,7 @@ t_ha_failover_watcher_handoff() {
   # confirms the watcher is alive on the new leader.
   local deadline2=$(($(date +%s) + 120)) handoff=0
   while [ "$(date +%s)" -lt "$deadline2" ]; do
-    if docker logs "$leader2" 2>&1 | grep -E -q "pgbackrest-watcher: (no action|backup completed|gap-recovery state cleared|running backup)"; then
+    if docker logs "$leader2" 2>&1 | grep -E -q "pgbackrest-watcher: (no action|backup --type=[a-z]+ completed|gap-recovery state cleared|running pgbackrest backup)"; then
       handoff=1
       break
     fi
@@ -4982,11 +4979,11 @@ t_ha_failover_watcher_handoff() {
 
   # Catalog counts only see COMPLETED backups — a redundant backup still in
   # flight (or one that failed) is invisible to the check above. The watcher
-  # logs `running backup` before invoking pgbackrest, so leader2's logs are
+  # logs `running pgbackrest backup` before invoking pgbackrest, so leader2's logs are
   # the attempt-level ground truth. Match the message text only: tracing
   # wraps the key=value fields that follow it in ANSI codes, so
   # `backup_type=...` is not a contiguous string in raw docker logs.
-  if logs_contain "$leader2" "pgbackrest-watcher: running backup"; then
+  if logs_contain "$leader2" "pgbackrest-watcher: running pgbackrest backup"; then
     ko t_ha_failover_watcher_handoff "new leader attempted a backup post-promotion (running-backup line in logs)"
     fail_dump t_ha_failover_watcher_handoff "$leader2"
     teardown_scope "$scope"
@@ -5093,7 +5090,7 @@ t_ha_failover_adopts_catalog_history() {
   # through. The watcher loop is single-threaded — the adoption line having
   # printed proves nothing was in flight at that instant — and this closes
   # the rest of the window: no attempt may have been logged at all.
-  if logs_contain "$leader2" "pgbackrest-watcher: running backup"; then
+  if logs_contain "$leader2" "pgbackrest-watcher: running pgbackrest backup"; then
     ko t_ha_failover_adopts_catalog_history "new leader attempted a backup despite adopting (running-backup line in logs)"
     fail_dump t_ha_failover_adopts_catalog_history "$leader2"
     teardown_scope "$scope"

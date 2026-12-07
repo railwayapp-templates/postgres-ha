@@ -125,20 +125,8 @@ pub fn validate_wal_archive_bucket(volume_root: &str) {
             return;
         }
     };
-    let invalid = if val.contains("${{") || val.contains("}}") {
-        Some(VALIDATE_BUCKET_REASON_TEMPLATE_REF)
-    } else if val.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        Some(VALIDATE_BUCKET_REASON_WHITESPACE)
-    } else if env::var("WAL_ARCHIVE_BUCKET_ALLOW_UUID")
-        .ok()
-        .filter(|s| s == "1")
-        .is_none()
-        && is_uuid_shape(&val)
-    {
-        Some(VALIDATE_BUCKET_REASON_UUID_SHAPE)
-    } else {
-        None
-    };
+    let allow_uuid = env::var("WAL_ARCHIVE_BUCKET_ALLOW_UUID").ok().as_deref() == Some("1");
+    let invalid = bucket_invalid_reason(&val, allow_uuid);
 
     let Some(reason) = invalid else {
         // Valid bucket name; remove any stale sentinel from a previous
@@ -183,6 +171,22 @@ pub fn validate_wal_archive_bucket(volume_root: &str) {
         "WAL_ARCHIVE_ENDPOINT",
     ] {
         env::remove_var(key);
+    }
+}
+
+/// Why `val` cannot name a bucket, or `None` when it can: an unresolved
+/// Railway template reference, whitespace or control characters, or (unless
+/// `allow_uuid`) the shape of a raw bucket id. The reason is the sentinel
+/// payload the admin monitor reads.
+pub fn bucket_invalid_reason(val: &str, allow_uuid: bool) -> Option<&'static str> {
+    if val.contains("${{") || val.contains("}}") {
+        Some(VALIDATE_BUCKET_REASON_TEMPLATE_REF)
+    } else if val.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        Some(VALIDATE_BUCKET_REASON_WHITESPACE)
+    } else if !allow_uuid && is_uuid_shape(val) {
+        Some(VALIDATE_BUCKET_REASON_UUID_SHAPE)
+    } else {
+        None
     }
 }
 
