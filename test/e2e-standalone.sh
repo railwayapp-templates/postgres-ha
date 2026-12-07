@@ -1201,6 +1201,64 @@ t_stop_after_backup_process_death_is_not_delayed() {
   docker volume rm "$vol" >/dev/null
 }
 
+t_stale_postmaster_pid_does_not_refuse_boot() {
+  # A killed container leaves postmaster.pid behind. The server's own
+  # stale-file check asks whether the recorded PID is alive under its user;
+  # in the next container that number can belong to a backup process, and
+  # the server then refuses to start ("lock file already exists"). The
+  # file is removed at boot instead, once the volume lock rules out
+  # another container. The PID written here is the one a backup process
+  # had before the kill; when the next container gives it the same one the
+  # refusal itself shows, otherwise the missing removal does.
+  local t=t_stale_postmaster_pid_does_not_refuse_boot
+  local name=t-stalepid-${PG_VERSION}
+  local vol=${name}-vol
+  if ! rebuild_image; then
+    ko "$t" "could not rebuild $IMAGE"
+    return
+  fi
+  reset_bucket
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  run_archiving_pg "$name" "$vol" -e PGDATA=/var/lib/postgresql/data/pgdata
+  wait_for_log_line "$name" "init process complete" 120 \
+    || { ko "$t" "initdb did not complete"; fail_dump "$t" "$name"; return; }
+  wait_for_pg "$name" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -c "CREATE TABLE stale_probe AS SELECT 1 AS id" >/dev/null
+  # The first boot ran initdb, so its PIDs are not those of a later boot.
+  # Restart once so the PID read below is a later boot's.
+  docker restart "$name" >/dev/null
+  wait_for_pg "$name" || { ko "$t" "postgres did not restart"; fail_dump "$t" "$name"; return; }
+  local backup_pid
+  backup_pid=$(docker exec "$name" pgrep -o -u postgres -f "$WATCHER_PROCESS" 2>/dev/null)
+  [ -n "$backup_pid" ] || { ko "$t" "no backup process to take a PID from"; fail_dump "$t" "$name"; return; }
+
+  # Killed and replaced, as a crashed deployment is: the new container has
+  # nothing of the old one but the volume.
+  docker rm -f "$name" >/dev/null
+  # The backup process tends to get the same PID in the next container;
+  # record it as the postmaster's.
+  docker run --rm --label postgres-ha-standalone-e2e=1 -u postgres \
+    -v "$vol:/var/lib/postgresql/data" --entrypoint /bin/sh "$IMAGE" -c \
+    "f=/var/lib/postgresql/data/pgdata/postmaster.pid; test -f \$f && sed -i '1s/.*/$backup_pid/' \$f" \
+    || { ko "$t" "test setup: the killed container left no postmaster.pid"; return; }
+
+  run_archiving_pg "$name" "$vol" -e PGDATA=/var/lib/postgresql/data/pgdata
+  wait_for_pg "$name" || { ko "$t" "the server did not start over the stale postmaster.pid"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "removing stale /var/lib/postgresql/data/pgdata/postmaster.pid" 5 \
+    || { ko "$t" "no line saying the stale postmaster.pid was removed"; fail_dump "$t" "$name"; return; }
+  if logs_have "$name" 'lock file "postmaster.pid" already exists'; then
+    ko "$t" "the server refused a boot over the stale postmaster.pid"; fail_dump "$t" "$name"; return
+  fi
+  local rows
+  rows=$(docker exec "$name" psql -U postgres -At -c "SELECT count(*) FROM stale_probe" 2>/dev/null)
+  assert_eq "$rows" "1" "rows after crash recovery" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 t_unasked_clean_exit_is_nonzero() {
   # A postgres that shuts down CLEANLY without anyone asking (here: its
   # postmaster.pid is unlinked and its once-per-minute lock-file recheck
@@ -6566,6 +6624,7 @@ ALL_TESTS=(
   t_ssl_hybrid_key_exchange
   t_log_to_stdout_moves_server_stream
   t_runtime_lock_blocks_overlapping_boot
+  t_stale_postmaster_pid_does_not_refuse_boot
   t_unasked_clean_exit_is_nonzero
   t_requested_stop_still_exits_zero
   t_stop_is_clean_and_restart_keeps_watcher
