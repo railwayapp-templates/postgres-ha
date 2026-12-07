@@ -503,6 +503,16 @@ image. Each is a `CREATE EXTENSION` away on the primary (`vector`, `postgis`,
 `pgaudit`), from psql or the dashboard's Extensions card. Replicas need no
 step: the catalog replicates and every member's image carries the library.
 
+On Postgres 15 and newer the image also ships
+[pgmq](https://github.com/pgmq/pgmq), a message queue built on plain tables
+(`CREATE EXTENSION pgmq` on the primary, which a database owner can run
+without superuser). It has no PGDG package, so the image build takes its
+files from the upstream release tarball, pinned by version and checksum
+(`PGMQ_VERSION` and `PGMQ_SHA256` in the Dockerfile, moved together). It is
+SQL and PL/pgSQL only: nothing is preloaded, queues replicate like any other
+table and a failover keeps their unread messages. Partitioned queues
+(`pgmq.create_partitioned`) need pg_partman, which the image does not ship.
+
 pgaudit refuses to load any way but `shared_preload_libraries`, so the image
 preloads it next to `pg_stat_statements`. It does so per member: at boot each
 member reads the DCS list and writes that list plus the image libraries into
