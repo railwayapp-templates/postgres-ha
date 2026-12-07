@@ -13,8 +13,8 @@ use postgres_patroni::pgbackrest::read_wal_level;
 use postgres_patroni::{
     cert_expires_within, cert_key_is_p384, ensure_image_preload_libraries, initdb_started_marker,
     is_patroni_enabled, is_valid_x509v3_cert, major_upgrade, orphan_slots, pgdata, ssl_dir,
-    standalone_collation, standalone_pitr, standalone_post_upgrade, standalone_restore,
-    sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
+    standalone_collation, standalone_config_restore, standalone_pitr, standalone_post_upgrade,
+    standalone_restore, sudo_command, volume_lock, volume_root, EXPECTED_VOLUME_MOUNT_PATH,
 };
 use std::env;
 use std::io::Write;
@@ -579,6 +579,13 @@ async fn main() -> Result<()> {
         // In-process for the same reason as the reaper above.
         tokio::spawn(standalone_collation::refresh_after_boot(
             pgdata.clone(),
+            volume_root(),
+        ));
+
+        // After a major upgrade the ALTER SYSTEM settings are in a stash
+        // beside the data directory: re-apply them one at a time once the
+        // server answers. In-process, as above.
+        tokio::spawn(standalone_config_restore::restore_config_after_upgrade(
             volume_root(),
         ));
 
