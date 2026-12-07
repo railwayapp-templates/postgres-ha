@@ -424,6 +424,10 @@ pub async fn run_monitoring_loop(
 
     // Main health monitoring loop
     let mut failures = 0u32;
+    // Armed while Patroni rebuilds this member's data directory with the
+    // container already past startup — see `reclone_still_progressing`.
+    let mut reclone: Option<RecloneWatch> = None;
+    let pg_control = format!("{}/global/pg_control", config.data_dir);
     info!(
         interval = config.health_check_interval,
         max_failures = config.max_failures,
@@ -465,6 +469,24 @@ pub async fn run_monitoring_loop(
                     if failures > 0 {
                         info!(previous_failures = failures, "Patroni recovered");
                     }
+                    failures = 0;
+                    reclone = None;
+                } else if !Path::new(&pg_control).exists()
+                    && reclone_still_progressing(
+                        &mut reclone,
+                        volume_used_bytes(&config.data_dir),
+                        config.health_check_interval,
+                        config.max_startup_timeout,
+                    )
+                {
+                    // Patroni answers /health with 200 only while Postgres
+                    // runs, so the check fails for the whole of a re-clone
+                    // (self-heal's reinitialize, Patroni's own cleanup after
+                    // a failed rewind or a diverged timeline, an operator's
+                    // `patronictl reinit`). Exiting here would kill
+                    // pg_basebackup mid-stream and leave the control-less
+                    // pgdata the startup gate above exists to avoid, so a
+                    // clone that keeps landing bytes is not a failure.
                     failures = 0;
                 } else {
                     failures += 1;
@@ -752,6 +774,43 @@ async fn stop_postgres_directly(data_dir: &str) {
         sleep(Duration::from_secs(2)).await;
     }
     warn!("startup self-heal: postmaster survived both shutdown signals; leaving it to the recovery exit");
+}
+
+/// No-progress clock for a re-clone the steady-state loop is watching.
+#[derive(Debug)]
+struct RecloneWatch {
+    /// Volume-usage high-water mark, as in the startup gate.
+    high_water: u64,
+    stalled_secs: u64,
+}
+
+/// One steady-state poll that failed its health check with no pg_control on
+/// disk: a clone is in flight (pg_basebackup writes pg_control last). True
+/// while that clone is laying bytes down, or has been stalled for less than
+/// `max_stall_secs` — the same no-progress budget the startup gate gives a
+/// clone. False once it has gone that long without a new byte (a dead
+/// replication socket, no leader to clone from), after which the caller counts
+/// failed checks again and exits for recovery. Unit-tested.
+fn reclone_still_progressing(
+    watch: &mut Option<RecloneWatch>,
+    used: u64,
+    tick_secs: u64,
+    max_stall_secs: u64,
+) -> bool {
+    let Some(w) = watch else {
+        info!("Patroni is re-creating this replica (no pg_control); failed health checks do not count while the clone progresses");
+        *watch = Some(RecloneWatch {
+            high_water: used,
+            stalled_secs: 0,
+        });
+        return true;
+    };
+    if volume_progressed(&mut w.high_water, used) {
+        w.stalled_secs = 0;
+    } else {
+        w.stalled_secs += tick_secs;
+    }
+    w.stalled_secs < max_stall_secs
 }
 
 /// Outcome of one 5s startup poll. Pure so the progress-gated timeout is
@@ -1159,6 +1218,26 @@ mod tests {
         ));
         assert_eq!(baseline, start);
         assert!(!volume_progressed(&mut baseline, start));
+    }
+
+    #[test]
+    fn reclone_is_excused_while_bytes_land_and_until_the_stall_budget_runs_out() {
+        let mut watch = None;
+        // First control-less poll arms the watch.
+        assert!(reclone_still_progressing(&mut watch, 1_000, 5, 15));
+        // Bytes landing: excused, however long the clone runs.
+        for used in [2_000, 3_000, 4_000, 5_000, 6_000] {
+            assert!(reclone_still_progressing(&mut watch, used, 5, 15));
+        }
+        // Flat usage accrues toward the budget; one new byte resets it.
+        assert!(reclone_still_progressing(&mut watch, 6_000, 5, 15));
+        assert!(reclone_still_progressing(&mut watch, 6_000, 5, 15));
+        assert!(reclone_still_progressing(&mut watch, 6_001, 5, 15));
+        assert!(reclone_still_progressing(&mut watch, 6_001, 5, 15));
+        assert!(reclone_still_progressing(&mut watch, 6_001, 5, 15));
+        // Budget spent: no longer excused, and it stays that way while flat.
+        assert!(!reclone_still_progressing(&mut watch, 6_001, 5, 15));
+        assert!(!reclone_still_progressing(&mut watch, 6_001, 5, 15));
     }
 
     #[test]
