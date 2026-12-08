@@ -13,6 +13,7 @@ use nix::unistd::{ForkResult, Pid};
 use postgres_patroni::bootstrap::{reconcile_pg_stat_statements, refresh_collation_versions};
 use postgres_patroni::health_server::{self, HealthServerConfig, UnadoptedVariable};
 use postgres_patroni::major_upgrade;
+use postgres_patroni::otel_metrics;
 use postgres_patroni::patroni::cluster_proof::{ask_leader, Cluster, LeaderAnswer};
 use postgres_patroni::patroni::etcd_kv::{etcd_gateway_token, etcd_range};
 use postgres_patroni::patroni::etcd_preflight::{
@@ -2111,6 +2112,9 @@ async fn async_main() -> Result<()> {
     // its (previously discarded) task handle.
     // It runs independently and queries PostgreSQL directly for primary/replica status
     health_server::spawn(health_config, telemetry.clone());
+
+    // Postgres metrics over OTLP, when the service's variables ask for them.
+    otel_metrics::spawn();
 
     // Start Patroni and run monitoring loop
     let child = start_patroni(&config).await?;

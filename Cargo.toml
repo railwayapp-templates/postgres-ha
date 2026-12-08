@@ -49,6 +49,12 @@ axum = "0.8"
 # PostgreSQL client
 tokio-postgres = "0.7"
 
+# OpenTelemetry metrics (postgres-patroni's exporter). 0.30 is the newest
+# line whose dependencies build on the Rust 1.83 the images compile with.
+opentelemetry = { version = "0.30", default-features = false, features = ["metrics"] }
+opentelemetry_sdk = { version = "0.30", default-features = false, features = ["metrics"] }
+opentelemetry-otlp = { version = "0.30", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"] }
+
 [profile.release]
 lto = true
 codegen-units = 1
