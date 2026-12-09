@@ -4921,6 +4921,7 @@ t_reanchor_stale_marker_after_upgrade() {
   # come from the re-anchor resetting this file — not from the periodic
   # schedule and not from NEEDS_INITIAL_BACKUP on empty state.
   local stale_ok="000000010000000000000009.ok"
+  local stale_text="stale ok from the previous cluster"
   if ! in_stopped_volume "$vol" "
     set -e
     D=$PGDATA_IN_VOLUME
@@ -4928,7 +4929,7 @@ t_reanchor_stale_marker_after_upgrade() {
     printf 'sysid=%s\npg_version=%s\n' '${SYSID_A}' '${UPG_FROM_VERSION}' > \$D/.pgbackrest_repo_anchor
     printf 'last_full_at=%s\nlast_diff_at=%s\n' 9999999999 9999999999 > \$D/.pgbackrest_backup_state
     mkdir -p \$D/pgbackrest-spool/archive/main/out
-    printf '0\nstale ok from the previous cluster\n' > \$D/pgbackrest-spool/archive/main/out/${stale_ok}
+    printf '0\n%s\n' '${stale_text}' > \$D/pgbackrest-spool/archive/main/out/${stale_ok}
     chown -R postgres:postgres \$D/.pgbackrest_repo_path \$D/.pgbackrest_repo_anchor \
       \$D/.pgbackrest_backup_state \$D/pgbackrest-spool
   " >/dev/null 2>&1; then
@@ -4987,8 +4988,11 @@ t_reanchor_stale_marker_after_upgrade() {
 
   # A stale `.ok` is the dangerous leftover: pgBackRest reads it as proof the
   # segment was already pushed and skips the upload, silently punching a hole in
-  # the new path's WAL coverage.
-  if docker exec "$name" test -e "$PGDATA_IN_VOLUME/pgbackrest-spool/archive/main/out/${stale_ok}"; then
+  # the new path's WAL coverage. It is recognised by what was planted in it,
+  # not by its name: the upgraded cluster archives that same segment when its
+  # first backup starts, and pgBackRest then keeps a status of its own under
+  # the same name until the next segment is pushed.
+  if docker exec "$name" grep -qsF "$stale_text" "$PGDATA_IN_VOLUME/pgbackrest-spool/archive/main/out/${stale_ok}"; then
     ko "${FUNCNAME[0]}" "stale async status ${stale_ok} survived the re-anchor"
     fail_dump "${FUNCNAME[0]}" "$name"
     return
@@ -7086,6 +7090,12 @@ for t in "${TESTS[@]}"; do
   # state-file dependency). Convert to a hard failure so it can't hide.
   if [ "$PASS" -eq "$before_pass" ] && [ "$FAIL" -eq "$before_fail" ]; then
     ko "$t" "test exited without recording PASS or FAIL — likely a silent skip"
+  fi
+  # A failed test returns where it stopped and leaves its containers running.
+  # One that archives keeps writing to the bucket every test shares, and a
+  # later test that counts the bucket's objects then fails for it.
+  if [ "$FAIL" -gt "$before_fail" ]; then
+    cleanup_test_resources
   fi
 done
 
