@@ -3,11 +3,13 @@
 //! On when the service's variables carry an OTLP endpoint (Railway sets them
 //! on a service whose project has custom metrics; a user can point them at
 //! their own collector), off otherwise. Once per export interval the task
-//! reads `pg_stat_database` over the local socket and sends one batch:
-//! activity counters as the increase since the previous read, connection
-//! counts and sizes as they are. Names and units are those of the
-//! OpenTelemetry Collector's `postgresql` receiver, with the database name as
-//! a point attribute.
+//! reads the statistics views over the local socket and sends one batch:
+//! activity counters as the increase since the previous read; connections,
+//! locks, sizes, transaction ages, replication and archiving state as they
+//! are.
+//! Names and units are those of the OpenTelemetry Collector's `postgresql`
+//! receiver where it has the metric, with the database name as a point
+//! attribute.
 //!
 //! The increases are computed here, not by the SDK: fed the server's running
 //! totals, its delta mode sends the whole total as the first increase, so
@@ -16,7 +18,7 @@
 use crate::bootstrap::read_credentials;
 use crate::standalone_collation::{connect_named, Login};
 use anyhow::Context;
-use opentelemetry::metrics::{Counter, Meter, MeterProvider as _};
+use opentelemetry::metrics::{AsyncInstrument, Counter, Meter, MeterProvider as _};
 use opentelemetry::KeyValue;
 use opentelemetry_otlp::MetricExporter;
 use opentelemetry_sdk::error::OTelSdkResult;
@@ -44,11 +46,12 @@ const MAX_DATABASES: usize = 100;
 const NEVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// `pg_stat_database` columns that only grow: column, metric name, unit.
-const COUNTERS: [(&str, &str, &str); 11] = [
+const COUNTERS: [(&str, &str, &str); 12] = [
     ("xact_commit", "postgresql.commits", "1"),
     ("xact_rollback", "postgresql.rollbacks", "1"),
     ("deadlocks", "postgresql.deadlocks", "{deadlock}"),
     ("temp_files", "postgresql.temp_files", "{temp_file}"),
+    ("temp_bytes", "postgresql.temp.io", "By"),
     ("blks_hit", "postgresql.blks_hit", "{blks_hit}"),
     ("blks_read", "postgresql.blks_read", "{blks_read}"),
     ("tup_returned", "postgresql.tup_returned", "{tup_returned}"),
@@ -58,6 +61,54 @@ const COUNTERS: [(&str, &str, &str); 11] = [
     ("tup_deleted", "postgresql.tup_deleted", "{tup_deleted}"),
 ];
 type Totals = [i64; COUNTERS.len()];
+
+/// One row: limits, role, the longest-open transaction of any other client
+/// and the WAL archiver's totals.
+const SERVER_SQL: &str = "\
+    SELECT current_setting('max_connections')::bigint, pg_is_in_recovery(), \
+           COALESCE((SELECT EXTRACT(EPOCH FROM max(now() - xact_start)) FROM pg_stat_activity \
+                     WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()), 0)::float8, \
+           current_setting('archive_mode') <> 'off', archived_count, failed_count, \
+           EXTRACT(EPOCH FROM now() - last_archived_time)::float8 \
+    FROM pg_stat_archiver";
+
+/// Other clients' connections per state. Every state is a row, so one with
+/// no connection reads as 0 instead of going missing.
+const CONNECTIONS_SQL: &str = "\
+    SELECT s.state, count(a.pid) \
+    FROM (VALUES ('active'), ('idle'), ('idle in transaction'), \
+                 ('idle in transaction (aborted)')) s(state) \
+    LEFT JOIN pg_stat_activity a ON a.state = s.state AND a.backend_type = 'client backend' \
+                                AND a.pid <> pg_backend_pid() \
+    GROUP BY s.state";
+
+/// Other backends' locks per mode, held and waited for. Every pair is a row,
+/// as with the connection states. The lock each transaction holds on its own
+/// id is left out: there is one per open transaction and it says nothing
+/// about contention. A wait on another transaction's id (a row lock) counts.
+const LOCKS_SQL: &str = "\
+    SELECT m.mode, w.waiting, count(l.locktype) \
+    FROM (VALUES ('AccessShareLock'), ('RowShareLock'), ('RowExclusiveLock'), \
+                 ('ShareUpdateExclusiveLock'), ('ShareLock'), ('ShareRowExclusiveLock'), \
+                 ('ExclusiveLock'), ('AccessExclusiveLock'), ('SIReadLock')) m(mode) \
+    CROSS JOIN (VALUES (false), (true)) w(waiting) \
+    LEFT JOIN pg_locks l ON l.mode = m.mode AND l.granted <> w.waiting \
+                        AND l.pid IS DISTINCT FROM pg_backend_pid() \
+                        AND NOT (l.granted AND l.locktype IN ('virtualxid', 'transactionid')) \
+    GROUP BY m.mode, w.waiting";
+
+/// The standbys streaming from this server (a base backup has no replay
+/// position and is left out), by the name they connect under: on Railway
+/// their address changes with every deploy.
+const STANDBYS_SQL: &str = "\
+    SELECT application_name, \
+           GREATEST(COALESCE(pg_wal_lsn_diff( \
+               CASE WHEN pg_is_in_recovery() THEN pg_last_wal_receive_lsn() \
+                    ELSE pg_current_wal_lsn() END, replay_lsn), 0), 0)::bigint, \
+           EXTRACT(EPOCH FROM write_lag)::float8, EXTRACT(EPOCH FROM flush_lag)::float8, \
+           EXTRACT(EPOCH FROM replay_lag)::float8 \
+    FROM pg_stat_replication WHERE replay_lsn IS NOT NULL";
+const OPERATIONS: [&str; 3] = ["write", "flush", "replay"];
 
 struct Config {
     interval: Duration,
@@ -111,7 +162,32 @@ struct Database {
     name: String,
     backends: i64,
     size: i64,
+    /// Transactions since the database was last frozen: the distance
+    /// already covered toward wraparound.
+    xid_age: i64,
     totals: Totals,
+}
+
+struct Standby {
+    name: String,
+    /// Bytes of WAL it has not replayed yet.
+    behind: i64,
+    /// Seconds of delay per entry of `OPERATIONS`; None while it is idle.
+    delay: [Option<f64>; 3],
+}
+
+struct Locks {
+    mode: String,
+    waiting: bool,
+    count: i64,
+}
+
+#[derive(Clone, Copy)]
+struct Archiver {
+    archived: i64,
+    failed: i64,
+    /// None before the first segment is archived.
+    last_archived_age: Option<f64>,
 }
 
 /// The latest read, for the instruments that report values as they are.
@@ -119,6 +195,14 @@ struct Database {
 struct Snapshot {
     databases: Vec<Database>,
     max_connections: i64,
+    in_recovery: bool,
+    /// Seconds the longest-open transaction has been open; 0 with none.
+    oldest_transaction: f64,
+    connections: Vec<(String, i64)>,
+    locks: Vec<Locks>,
+    standbys: Vec<Standby>,
+    /// None while `archive_mode` is off.
+    archiver: Option<Archiver>,
 }
 
 /// Start the exporter if the service's variables ask for it. Needs a tokio
@@ -154,14 +238,18 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .iter()
         .map(|(_, name, unit)| meter.u64_counter(*name).with_unit(*unit).build())
         .collect();
+    let files = |name| meter.u64_counter(name).with_unit("{file}").build();
+    let archived = files("postgresql.archiver.archived");
+    let failed = files("postgresql.archiver.failed");
     info!(
         interval_secs = config.interval.as_secs(),
         "{PREFIX}: exporting Postgres metrics over OTLP"
     );
 
-    let sql = read_sql();
+    let sql = databases_sql();
     let mut client = None;
     let mut before: HashMap<u32, Totals> = HashMap::new();
+    let mut archiver_before: Option<Archiver> = None;
     let mut failing = false;
     // The first read waits one interval: the server is still starting.
     let mut ticks = interval_at(Instant::now() + config.interval, config.interval);
@@ -192,6 +280,11 @@ async fn run(config: Config) -> anyhow::Result<()> {
             }
         }
         before = read.databases.iter().map(|d| (d.oid, d.totals)).collect();
+        if let (Some(before), Some(now)) = (archiver_before, read.archiver) {
+            archived.add(increase(before.archived, now.archived), &[]);
+            failed.add(increase(before.failed, now.failed), &[]);
+        }
+        archiver_before = read.archiver;
         if let Ok(mut latest) = snapshot.lock() {
             *latest = read;
         }
@@ -202,10 +295,15 @@ async fn run(config: Config) -> anyhow::Result<()> {
     }
 }
 
+/// A total's increase since the previous read. One that went down
+/// (statistics reset, crash recovery) counts as no increase.
+fn increase(before: i64, now: i64) -> u64 {
+    u64::try_from(now - before).unwrap_or(0)
+}
+
 /// Each counter's increase per database since the previous read. A database
-/// seen for the first time yields nothing: its totals predate us. A total
-/// that went down (statistics reset, crash recovery) counts as no increase.
-/// Keyed by oid, so a rename keeps its history.
+/// seen for the first time yields nothing: its totals predate us. Keyed by
+/// oid, so a rename keeps its history.
 fn increases<'a>(
     before: &HashMap<u32, Totals>,
     databases: &'a [Database],
@@ -214,23 +312,23 @@ fn increases<'a>(
         .iter()
         .filter_map(|database| {
             let before = before.get(&database.oid)?;
-            let mut increase = [0; COUNTERS.len()];
-            for (i, by) in increase.iter_mut().enumerate() {
-                *by = u64::try_from(database.totals[i] - before[i]).unwrap_or(0);
+            let mut by = [0; COUNTERS.len()];
+            for (i, by) in by.iter_mut().enumerate() {
+                *by = increase(before[i], database.totals[i]);
             }
-            Some((database.name.as_str(), increase))
+            Some((database.name.as_str(), by))
         })
         .collect()
 }
 
-fn read_sql() -> String {
+fn databases_sql() -> String {
     let counters: Vec<String> = COUNTERS
         .iter()
         .map(|(column, ..)| format!("s.{column}"))
         .collect();
     format!(
         "SELECT d.oid, d.datname::text, s.numbackends::bigint, pg_database_size(d.oid), \
-                current_setting('max_connections')::bigint, {} \
+                age(d.datfrozenxid)::bigint, {} \
          FROM pg_database d JOIN pg_stat_database s ON s.datid = d.oid \
          WHERE d.datallowconn AND NOT d.datistemplate \
          ORDER BY d.oid LIMIT {MAX_DATABASES}",
@@ -246,25 +344,57 @@ async fn read(open: Option<Client>, sql: &str) -> anyhow::Result<(Client, Snapsh
         Some(client) if !client.is_closed() => client,
         _ => connect_named(&login()?, "postgres", "postgres-wrapper otel-metrics").await?,
     };
-    let rows = timeout(READ_TIMEOUT, client.query(sql, &[]))
+    let read = timeout(READ_TIMEOUT, query(&client, sql))
         .await
         .context("the read timed out")??;
+    Ok((client, read))
+}
+
+async fn query(client: &Client, databases_sql: &str) -> anyhow::Result<Snapshot> {
     let mut read = Snapshot::default();
-    for row in &rows {
+    for row in client.query(databases_sql, &[]).await? {
         let mut totals = [0; COUNTERS.len()];
         for (i, total) in totals.iter_mut().enumerate() {
             *total = row.try_get(5 + i)?;
         }
-        read.max_connections = row.try_get(4)?;
         read.databases.push(Database {
             oid: row.try_get(0)?,
             name: row.try_get(1)?,
             backends: row.try_get(2)?,
             size: row.try_get(3)?,
+            xid_age: row.try_get(4)?,
             totals,
         });
     }
-    Ok((client, read))
+    let server = client.query_one(SERVER_SQL, &[]).await?;
+    read.max_connections = server.try_get(0)?;
+    read.in_recovery = server.try_get(1)?;
+    read.oldest_transaction = server.try_get(2)?;
+    if server.try_get(3)? {
+        read.archiver = Some(Archiver {
+            archived: server.try_get(4)?,
+            failed: server.try_get(5)?,
+            last_archived_age: server.try_get(6)?,
+        });
+    }
+    for row in client.query(CONNECTIONS_SQL, &[]).await? {
+        read.connections.push((row.try_get(0)?, row.try_get(1)?));
+    }
+    for row in client.query(LOCKS_SQL, &[]).await? {
+        read.locks.push(Locks {
+            mode: row.try_get(0)?,
+            waiting: row.try_get(1)?,
+            count: row.try_get(2)?,
+        });
+    }
+    for row in client.query(STANDBYS_SQL, &[]).await? {
+        read.standbys.push(Standby {
+            name: row.try_get(0)?,
+            behind: row.try_get(1)?,
+            delay: [row.try_get(2)?, row.try_get(3)?, row.try_get(4)?],
+        });
+    }
+    Ok(read)
 }
 
 /// The superuser of whichever server this container runs.
@@ -279,46 +409,116 @@ fn login() -> anyhow::Result<Login> {
     })
 }
 
-/// The instruments that report the latest read as it is. A database that is
-/// dropped simply stops being reported.
+type Points<T> = Vec<(T, Vec<KeyValue>)>;
+
+/// A callback reporting `points` of the latest read.
+fn observe<T: 'static>(
+    snapshot: &Arc<Mutex<Snapshot>>,
+    points: fn(&Snapshot) -> Points<T>,
+) -> impl Fn(&dyn AsyncInstrument<T>) + Send + Sync + 'static {
+    let snapshot = snapshot.clone();
+    move |observer| {
+        let Ok(latest) = snapshot.lock() else { return };
+        for (value, attributes) in points(&latest) {
+            observer.observe(value, &attributes);
+        }
+    }
+}
+
+fn per_database(read: &Snapshot, value: fn(&Database) -> i64) -> Points<i64> {
+    let point = |d: &Database| (value(d), vec![KeyValue::new(DATABASE, d.name.clone())]);
+    read.databases.iter().map(point).collect()
+}
+
+fn wal_delays(read: &Snapshot) -> Points<f64> {
+    let mut points = Vec::new();
+    for standby in &read.standbys {
+        for (operation, delay) in OPERATIONS.iter().zip(standby.delay) {
+            let Some(delay) = delay else { continue };
+            let attributes = vec![
+                KeyValue::new("operation", *operation),
+                KeyValue::new("replication_client", standby.name.clone()),
+            ];
+            points.push((delay, attributes));
+        }
+    }
+    points
+}
+
+fn lock_counts(read: &Snapshot) -> Points<i64> {
+    let point = |locks: &Locks| {
+        let state = if locks.waiting { "waiting" } else { "granted" };
+        let attributes = vec![
+            KeyValue::new("mode", locks.mode.clone()),
+            KeyValue::new("state", state),
+        ];
+        (locks.count, attributes)
+    };
+    read.locks.iter().map(point).collect()
+}
+
+/// The instruments that report the latest read as it is. What is no longer
+/// there (a dropped database, a standby that left) stops being reported.
+/// Values that add up across their attribute are sums, the rest gauges.
 fn observe_snapshot(meter: &Meter, snapshot: &Arc<Mutex<Snapshot>>) {
-    let per_database = |name: &'static str, unit: &'static str, value: fn(&Database) -> i64| {
-        let snapshot = snapshot.clone();
+    let sum = |name: &'static str, unit: &'static str, points| {
         meter
             .i64_observable_up_down_counter(name)
             .with_unit(unit)
-            .with_callback(move |observer| {
-                let Ok(latest) = snapshot.lock() else { return };
-                for database in &latest.databases {
-                    let attributes = [KeyValue::new(DATABASE, database.name.clone())];
-                    observer.observe(value(database), &attributes);
-                }
-            })
+            .with_callback(observe(snapshot, points))
             .build();
     };
-    per_database("postgresql.backends", "1", |d| d.backends);
-    per_database("postgresql.db_size", "By", |d| d.size);
-
-    let latest = snapshot.clone();
-    meter
-        .i64_observable_up_down_counter("postgresql.database.count")
-        .with_unit("{databases}")
-        .with_callback(move |observer| {
-            if let Ok(latest) = latest.lock() {
-                observer.observe(latest.databases.len() as i64, &[]);
-            }
-        })
-        .build();
-    let latest = snapshot.clone();
-    meter
-        .i64_observable_gauge("postgresql.connection.max")
-        .with_unit("{connections}")
-        .with_callback(move |observer| {
-            if let Ok(latest) = latest.lock() {
-                observer.observe(latest.max_connections, &[]);
-            }
-        })
-        .build();
+    let gauge = |name: &'static str, unit: &'static str, points| {
+        meter
+            .i64_observable_gauge(name)
+            .with_unit(unit)
+            .with_callback(observe(snapshot, points))
+            .build();
+    };
+    let seconds = |name: &'static str, points| {
+        meter
+            .f64_observable_gauge(name)
+            .with_unit("s")
+            .with_callback(observe(snapshot, points))
+            .build();
+    };
+    sum("postgresql.backends", "1", |s| {
+        per_database(s, |d| d.backends)
+    });
+    sum("postgresql.db_size", "By", |s| per_database(s, |d| d.size));
+    sum("postgresql.database.count", "{databases}", |s| {
+        vec![(s.databases.len() as i64, vec![])]
+    });
+    sum("postgresql.connection.count", "{connections}", |s| {
+        let point =
+            |(state, count): &(String, i64)| (*count, vec![KeyValue::new("state", state.clone())]);
+        s.connections.iter().map(point).collect()
+    });
+    sum("postgresql.lock.count", "{lock}", lock_counts);
+    gauge("postgresql.connection.max", "{connections}", |s| {
+        vec![(s.max_connections, vec![])]
+    });
+    gauge("postgresql.database.xid_age", "{transaction}", |s| {
+        per_database(s, |d| d.xid_age)
+    });
+    gauge("postgresql.in_recovery", "1", |s| {
+        vec![(i64::from(s.in_recovery), vec![])]
+    });
+    gauge("postgresql.replication.data_delay", "By", |s| {
+        let point = |standby: &Standby| {
+            let client = KeyValue::new("replication_client", standby.name.clone());
+            (standby.behind, vec![client])
+        };
+        s.standbys.iter().map(point).collect()
+    });
+    seconds("postgresql.wal.delay", wal_delays);
+    seconds("postgresql.transaction.oldest_age", |s| {
+        vec![(s.oldest_transaction, vec![])]
+    });
+    seconds("postgresql.archiver.last_archived_age", |s| {
+        let age = s.archiver.and_then(|archiver| archiver.last_archived_age);
+        age.map(|age| (age, vec![])).into_iter().collect()
+    });
 }
 
 /// The OTLP exporter, logging each change in its outcome: the reader reports
@@ -435,6 +635,7 @@ mod tests {
             name: name.to_string(),
             backends: 0,
             size: 0,
+            xid_age: 0,
             totals,
         }
     }
@@ -487,9 +688,48 @@ mod tests {
 
     #[test]
     fn the_read_selects_one_column_per_counter() {
-        let sql = read_sql();
+        let sql = databases_sql();
         for (column, ..) in COUNTERS {
             assert!(sql.contains(&format!("s.{column}")), "{column}");
         }
+    }
+
+    #[test]
+    fn a_standby_reports_only_the_delays_it_has() {
+        let read = Snapshot {
+            standbys: vec![Standby {
+                name: "postgres-2".to_string(),
+                behind: 0,
+                delay: [None, Some(0.5), None],
+            }],
+            ..Snapshot::default()
+        };
+        let points = wal_delays(&read);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].0, 0.5);
+        assert_eq!(points[0].1[0], KeyValue::new("operation", "flush"));
+        assert_eq!(
+            points[0].1[1],
+            KeyValue::new("replication_client", "postgres-2")
+        );
+    }
+
+    #[test]
+    fn a_lock_is_reported_under_its_mode_and_whether_it_waits() {
+        let locks = |waiting, count| Locks {
+            mode: "ShareLock".to_string(),
+            waiting,
+            count,
+        };
+        let read = Snapshot {
+            locks: vec![locks(false, 3), locks(true, 1)],
+            ..Snapshot::default()
+        };
+        let points = lock_counts(&read);
+        assert_eq!(points[0].0, 3);
+        assert_eq!(points[0].1[0], KeyValue::new("mode", "ShareLock"));
+        assert_eq!(points[0].1[1], KeyValue::new("state", "granted"));
+        assert_eq!(points[1].0, 1);
+        assert_eq!(points[1].1[1], KeyValue::new("state", "waiting"));
     }
 }

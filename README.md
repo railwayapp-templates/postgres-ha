@@ -654,18 +654,42 @@ spoken; `OTEL_SDK_DISABLED=true` or `OTEL_METRICS_EXPORTER=none` turns the
 exporter off.
 
 Once per `OTEL_METRIC_EXPORT_INTERVAL` (default 60s, at least 10s) the wrapper
-reads `pg_stat_database` over the local socket and sends, per database (the
+reads the statistics views over the local socket and sends, per database (the
 first 100 by oid) with the name in `postgresql.database.name`:
 
 - counters: `postgresql.commits`, `postgresql.rollbacks`,
-  `postgresql.deadlocks`, `postgresql.temp_files`, `postgresql.blks_hit`,
-  `postgresql.blks_read`, `postgresql.tup_returned`, `postgresql.tup_fetched`,
-  `postgresql.tup_inserted`, `postgresql.tup_updated`, `postgresql.tup_deleted`
-- current values: `postgresql.backends`, `postgresql.db_size`
+  `postgresql.deadlocks`, `postgresql.temp_files`, `postgresql.temp.io`,
+  `postgresql.blks_hit`, `postgresql.blks_read`, `postgresql.tup_returned`,
+  `postgresql.tup_fetched`, `postgresql.tup_inserted`,
+  `postgresql.tup_updated`, `postgresql.tup_deleted`
+- current values: `postgresql.backends`, `postgresql.db_size`,
+  `postgresql.database.xid_age` (transactions since the last freeze, the
+  distance covered toward wraparound)
 
-and for the server: `postgresql.database.count`, `postgresql.connection.max`.
-The names and units are those of the OpenTelemetry Collector's `postgresql`
-receiver.
+and for the server:
+
+- `postgresql.database.count`, `postgresql.connection.max`
+- `postgresql.connection.count` by `state` (`active`, `idle`,
+  `idle in transaction`, `idle in transaction (aborted)`) and
+  `postgresql.transaction.oldest_age`, the seconds the longest-open
+  transaction has been open. The exporter's own connection is not counted.
+- `postgresql.lock.count` by `mode` (`RowExclusiveLock`,
+  `AccessExclusiveLock`, ...) and `state` (`granted`, `waiting`). The lock
+  every transaction holds on its own id is not counted; a wait on another
+  transaction's id, which is what a row-lock wait looks like, is.
+- `postgresql.in_recovery`: 1 on a replica, 0 on the primary or a standalone
+  server
+- on a server with standbys, per `replication_client` (the standby's
+  `application_name`, which is its Patroni member name):
+  `postgresql.replication.data_delay` (bytes not replayed yet) and
+  `postgresql.wal.delay` (seconds, by `operation`: `write`, `flush`,
+  `replay`; absent while the standby is idle)
+- with `archive_mode` on: `postgresql.archiver.archived` and
+  `postgresql.archiver.failed` (WAL segments, counters) and
+  `postgresql.archiver.last_archived_age` (seconds)
+
+Where the OpenTelemetry Collector's `postgresql` receiver has the metric, the
+name and unit are its own.
 
 ### Log streams
 
