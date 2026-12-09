@@ -5,7 +5,8 @@
 //! their own collector), off otherwise. Once per export interval the task
 //! reads the statistics views over the local socket and sends one batch:
 //! activity counters as the increase since the previous read; connections,
-//! sizes, transaction ages, replication and archiving state as they are.
+//! locks, sizes, transaction ages, replication and archiving state as they
+//! are.
 //! Names and units are those of the OpenTelemetry Collector's `postgresql`
 //! receiver where it has the metric, with the database name as a point
 //! attribute.
@@ -80,6 +81,21 @@ const CONNECTIONS_SQL: &str = "\
     LEFT JOIN pg_stat_activity a ON a.state = s.state AND a.backend_type = 'client backend' \
                                 AND a.pid <> pg_backend_pid() \
     GROUP BY s.state";
+
+/// Other backends' locks per mode, held and waited for. Every pair is a row,
+/// as with the connection states. The lock each transaction holds on its own
+/// id is left out: there is one per open transaction and it says nothing
+/// about contention. A wait on another transaction's id (a row lock) counts.
+const LOCKS_SQL: &str = "\
+    SELECT m.mode, w.waiting, count(l.locktype) \
+    FROM (VALUES ('AccessShareLock'), ('RowShareLock'), ('RowExclusiveLock'), \
+                 ('ShareUpdateExclusiveLock'), ('ShareLock'), ('ShareRowExclusiveLock'), \
+                 ('ExclusiveLock'), ('AccessExclusiveLock'), ('SIReadLock')) m(mode) \
+    CROSS JOIN (VALUES (false), (true)) w(waiting) \
+    LEFT JOIN pg_locks l ON l.mode = m.mode AND l.granted <> w.waiting \
+                        AND l.pid IS DISTINCT FROM pg_backend_pid() \
+                        AND NOT (l.granted AND l.locktype IN ('virtualxid', 'transactionid')) \
+    GROUP BY m.mode, w.waiting";
 
 /// The standbys streaming from this server (a base backup has no replay
 /// position and is left out), by the name they connect under: on Railway
@@ -160,6 +176,12 @@ struct Standby {
     delay: [Option<f64>; 3],
 }
 
+struct Locks {
+    mode: String,
+    waiting: bool,
+    count: i64,
+}
+
 #[derive(Clone, Copy)]
 struct Archiver {
     archived: i64,
@@ -177,6 +199,7 @@ struct Snapshot {
     /// Seconds the longest-open transaction has been open; 0 with none.
     oldest_transaction: f64,
     connections: Vec<(String, i64)>,
+    locks: Vec<Locks>,
     standbys: Vec<Standby>,
     /// None while `archive_mode` is off.
     archiver: Option<Archiver>,
@@ -357,6 +380,13 @@ async fn query(client: &Client, databases_sql: &str) -> anyhow::Result<Snapshot>
     for row in client.query(CONNECTIONS_SQL, &[]).await? {
         read.connections.push((row.try_get(0)?, row.try_get(1)?));
     }
+    for row in client.query(LOCKS_SQL, &[]).await? {
+        read.locks.push(Locks {
+            mode: row.try_get(0)?,
+            waiting: row.try_get(1)?,
+            count: row.try_get(2)?,
+        });
+    }
     for row in client.query(STANDBYS_SQL, &[]).await? {
         read.standbys.push(Standby {
             name: row.try_get(0)?,
@@ -415,6 +445,18 @@ fn wal_delays(read: &Snapshot) -> Points<f64> {
     points
 }
 
+fn lock_counts(read: &Snapshot) -> Points<i64> {
+    let point = |locks: &Locks| {
+        let state = if locks.waiting { "waiting" } else { "granted" };
+        let attributes = vec![
+            KeyValue::new("mode", locks.mode.clone()),
+            KeyValue::new("state", state),
+        ];
+        (locks.count, attributes)
+    };
+    read.locks.iter().map(point).collect()
+}
+
 /// The instruments that report the latest read as it is. What is no longer
 /// there (a dropped database, a standby that left) stops being reported.
 /// Values that add up across their attribute are sums, the rest gauges.
@@ -452,6 +494,7 @@ fn observe_snapshot(meter: &Meter, snapshot: &Arc<Mutex<Snapshot>>) {
             |(state, count): &(String, i64)| (*count, vec![KeyValue::new("state", state.clone())]);
         s.connections.iter().map(point).collect()
     });
+    sum("postgresql.lock.count", "{lock}", lock_counts);
     gauge("postgresql.connection.max", "{connections}", |s| {
         vec![(s.max_connections, vec![])]
     });
@@ -669,5 +712,24 @@ mod tests {
             points[0].1[1],
             KeyValue::new("replication_client", "postgres-2")
         );
+    }
+
+    #[test]
+    fn a_lock_is_reported_under_its_mode_and_whether_it_waits() {
+        let locks = |waiting, count| Locks {
+            mode: "ShareLock".to_string(),
+            waiting,
+            count,
+        };
+        let read = Snapshot {
+            locks: vec![locks(false, 3), locks(true, 1)],
+            ..Snapshot::default()
+        };
+        let points = lock_counts(&read);
+        assert_eq!(points[0].0, 3);
+        assert_eq!(points[0].1[0], KeyValue::new("mode", "ShareLock"));
+        assert_eq!(points[0].1[1], KeyValue::new("state", "granted"));
+        assert_eq!(points[1].0, 1);
+        assert_eq!(points[1].1[1], KeyValue::new("state", "waiting"));
     }
 }

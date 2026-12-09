@@ -673,6 +673,10 @@ and for the server:
   `idle in transaction`, `idle in transaction (aborted)`) and
   `postgresql.transaction.oldest_age`, the seconds the longest-open
   transaction has been open. The exporter's own connection is not counted.
+- `postgresql.lock.count` by `mode` (`RowExclusiveLock`,
+  `AccessExclusiveLock`, ...) and `state` (`granted`, `waiting`). The lock
+  every transaction holds on its own id is not counted; a wait on another
+  transaction's id, which is what a row-lock wait looks like, is.
 - `postgresql.in_recovery`: 1 on a replica, 0 on the primary or a standalone
   server
 - on a server with standbys, per `replication_client` (the standby's
