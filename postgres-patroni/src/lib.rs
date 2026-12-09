@@ -10,6 +10,7 @@ pub mod bootstrap;
 pub mod health_server;
 pub mod major_upgrade;
 pub mod orphan_slots;
+pub mod otel_metrics;
 mod paths;
 pub mod patroni;
 pub mod pgbackrest;

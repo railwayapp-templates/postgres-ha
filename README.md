@@ -643,6 +643,30 @@ Access the HAProxy stats dashboard at `http://haproxy.railway.internal:8404/stat
 
 Requests to the stats page are not access-logged (the entrypoint reads it every 5s).
 
+### Metrics (OpenTelemetry)
+
+A Postgres node, HA or standalone, sends its own metrics over OTLP when its
+variables name an endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT` or
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`); without one nothing runs. Railway sets
+these variables on a service whose project has custom metrics, and a service
+can point them at its own collector instead. Only protobuf over HTTP is
+spoken; `OTEL_SDK_DISABLED=true` or `OTEL_METRICS_EXPORTER=none` turns the
+exporter off.
+
+Once per `OTEL_METRIC_EXPORT_INTERVAL` (default 60s, at least 10s) the wrapper
+reads `pg_stat_database` over the local socket and sends, per database (the
+first 100 by oid) with the name in `postgresql.database.name`:
+
+- counters: `postgresql.commits`, `postgresql.rollbacks`,
+  `postgresql.deadlocks`, `postgresql.temp_files`, `postgresql.blks_hit`,
+  `postgresql.blks_read`, `postgresql.tup_returned`, `postgresql.tup_fetched`,
+  `postgresql.tup_inserted`, `postgresql.tup_updated`, `postgresql.tup_deleted`
+- current values: `postgresql.backends`, `postgresql.db_size`
+
+and for the server: `postgresql.database.count`, `postgresql.connection.max`.
+The names and units are those of the OpenTelemetry Collector's `postgresql`
+receiver.
+
 ### Log streams
 
 A log pipeline that reads severity from the stream (Railway shows stdout as

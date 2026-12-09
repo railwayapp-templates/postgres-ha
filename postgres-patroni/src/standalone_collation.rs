@@ -56,13 +56,23 @@ pub(crate) async fn connect(db: &str) -> anyhow::Result<Client> {
 }
 
 pub(crate) async fn connect_as(login: &Login, db: &str) -> anyhow::Result<Client> {
+    connect_named(login, db, "postgres-wrapper collation-refresh").await
+}
+
+/// `connect_as`, under the application name the caller shows in
+/// `pg_stat_activity`.
+pub(crate) async fn connect_named(
+    login: &Login,
+    db: &str,
+    application_name: &str,
+) -> anyhow::Result<Client> {
     let mut config = tokio_postgres::Config::new();
     config
         .host(SOCKET_DIR)
         .port(5432)
         .user(&login.user)
         .dbname(db)
-        .application_name("postgres-wrapper collation-refresh")
+        .application_name(application_name)
         .connect_timeout(Duration::from_secs(5));
     if !login.password.is_empty() {
         config.password(&login.password);

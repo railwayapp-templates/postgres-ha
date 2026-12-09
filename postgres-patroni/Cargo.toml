@@ -36,6 +36,9 @@ tokio.workspace = true
 tracing.workspace = true
 axum.workspace = true
 tokio-postgres.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
 
 subtle = "2.6"
 stringprep = "0.1"
