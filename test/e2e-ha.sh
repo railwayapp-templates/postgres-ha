@@ -1260,6 +1260,114 @@ t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
   note "--start-fast chosen for checkpoint_timeout=20min; explicit PGBACKREST_START_FAST left alone"
 }
 
+# Megabytes of each file that are in the page cache, one figure per line.
+# mincore through ctypes: the image ships python3 and no fincore.
+cached_mib() {
+  local c="$1"; shift
+  docker exec -i "$c" python3 - "$@" <<'PY'
+import ctypes, mmap, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_ubyte)]
+for path in sys.argv[1:]:
+    size = os.path.getsize(path)
+    fd = os.open(path, os.O_RDONLY)
+    addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_PRIVATE, fd, 0)
+    vec = (ctypes.c_ubyte * -(-size // mmap.PAGESIZE))()
+    if libc.mincore(addr, size, vec) != 0:
+        sys.exit("mincore failed on " + path)
+    print(sum(b & 1 for b in vec) * mmap.PAGESIZE // 1048576)
+PY
+}
+
+# A full backup reads the whole data directory through the page cache, and
+# the container is metered with those pages until something drops them. The
+# watcher drops what the full brought in and keeps what was cached before it:
+# a table nobody had read is out of the cache again once the full is done,
+# and a table that was warm is still warm.
+t_watcher_full_releases_the_page_cache_it_filled() {
+  local t=t_watcher_full_releases_the_page_cache_it_filled
+  local scope=t-pagecache-${PG_VERSION}
+  reset_bucket
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  local n1 n2 n3
+  # shellcheck disable=SC2046
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts" $(archive_env_fast_watcher))
+
+  local leader; leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader"; teardown_scope "$scope"; return; }
+  wait_for_stanza_create "$leader" 90 || { ko "$t" "no stanza-create"; teardown_scope "$scope"; return; }
+  psql_leader "$leader" -c "SELECT pg_switch_wal();" >/dev/null
+  wait_for_watcher_backup "$leader" full 120 || { ko "$t" "no initial full"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  # Frozen and checkpointed, so Postgres has no page of either table left to
+  # write: a later write would put the page back in the cache by itself.
+  psql_leader "$leader" -q \
+    -c "CREATE TABLE pc_cold AS SELECT g, repeat(md5(g::text), 8) AS pad FROM generate_series(1, 110000) g" \
+    -c "CREATE TABLE pc_warm AS SELECT g, repeat(md5(g::text), 8) AS pad FROM generate_series(1, 25000) g" \
+    -c "VACUUM (FREEZE, ANALYZE) pc_cold" -c "VACUUM (FREEZE, ANALYZE) pc_warm" \
+    -c "CHECKPOINT" >/dev/null || { ko "$t" "could not create the tables"; teardown_scope "$scope"; return; }
+  local pgdata=/var/lib/postgresql/data/pgdata cold warm
+  cold="$pgdata/$(psql_leader "$leader" -tAc "SELECT pg_relation_filepath('pc_cold')")"
+  warm="$pgdata/$(psql_leader "$leader" -tAc "SELECT pg_relation_filepath('pc_warm')")"
+
+  # Both out of the cache, then the warm one read back, as a table in use is.
+  docker exec "$leader" python3 -c '
+import os, sys
+os.sync()
+for path in sys.argv[1:]:
+    fd = os.open(path, os.O_RDONLY)
+    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+' "$cold" "$warm"
+  docker exec "$leader" sh -c "cat '$warm' > /dev/null"
+
+  local cold_size warm_size cold_before warm_before
+  cold_size=$(($(docker exec "$leader" stat -c %s "$cold") / 1048576))
+  warm_size=$(($(docker exec "$leader" stat -c %s "$warm") / 1048576))
+  { read -r cold_before; read -r warm_before; } < <(cached_mib "$leader" "$cold" "$warm")
+  if [ "${cold_before:-x}" != "0" ] || [ "${warm_before:-0}" -lt "$((warm_size - 1))" ]; then
+    ko "$t" "setup: wanted the cold table out of the cache and the warm one in it, got cold=${cold_before:-?}/${cold_size} MiB warm=${warm_before:-?}/${warm_size} MiB; the run proves nothing"
+    teardown_scope "$scope"; return
+  fi
+
+  # Backdate last_full_at so the next poll fires another full.
+  local before_count; before_count=$(count_watcher_backup_logs "$leader" full)
+  docker exec -u postgres "$leader" bash -c '
+    f=/var/lib/postgresql/data/pgdata/.pgbackrest_backup_state
+    grep -v "^last_full_at=" "$f" > "$f.tmp" 2>/dev/null || true
+    echo "last_full_at=0" >> "$f.tmp"
+    mv "$f.tmp" "$f"
+  '
+  local deadline=$(($(date +%s) + 120)) hit=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ "$(count_watcher_backup_logs "$leader" full)" -gt "$before_count" ]; then hit=1; break; fi
+    sleep 2
+  done
+  if [ "$hit" != "1" ]; then
+    ko "$t" "no second full after backdating last_full_at"
+    fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+
+  local cold_after warm_after
+  { read -r cold_after; read -r warm_after; } < <(cached_mib "$leader" "$cold" "$warm")
+  if [ "${cold_after:-999}" -gt 2 ]; then
+    ko "$t" "the full left ${cold_after:-?} of the cold table's ${cold_size} MiB in the page cache"
+    fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+  if [ "${warm_after:-0}" -lt "$((warm_size - 1))" ]; then
+    ko "$t" "the table that was warm before the full has ${warm_after:-?} of ${warm_size} MiB cached after it; only what the backup read may be dropped"
+    fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+  if ! logs_contain "$leader" "released the page cache the full backup filled"; then
+    ko "$t" "the watcher did not log the release"
+    fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+
+  ok "$t"
+  note "cold table ${cold_size} MiB: ${cold_before} MiB cached before the full, ${cold_after} after; warm table ${warm_size} MiB: ${warm_before} before, ${warm_after} after"
+  teardown_scope "$scope"
+}
+
 t_watcher_periodic_full() {
   local scope=t-period-full-${PG_VERSION}
   reset_bucket
@@ -9231,6 +9339,7 @@ ALL_TESTS=(
   t_watcher_initial_full
   t_backup_start_fast_when_checkpoint_outlasts_db_timeout
   t_watcher_periodic_full
+  t_watcher_full_releases_the_page_cache_it_filled
   t_watcher_periodic_diff
   t_watcher_gap_recovery_full
   t_retention_expires_old_fulls
