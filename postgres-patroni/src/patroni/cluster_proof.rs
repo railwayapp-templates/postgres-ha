@@ -36,8 +36,10 @@ pub enum LeaderAnswer {
     Carries(String),
     /// It answered about every one of them, and its roles carry none.
     CarriesNone,
-    /// No leader answered: the DCS names none, or the one it names cannot be
-    /// reached right now.
+    /// The DCS answered and names no leader: no member holds the lock.
+    NoLeader,
+    /// No leader answered: the DCS could not be read, or the leader it names
+    /// cannot be reached right now.
     Silent,
 }
 
@@ -66,10 +68,18 @@ pub async fn ask_leader(
     else {
         return LeaderAnswer::Silent;
     };
+    let mut leaderless = false;
+    let mut named = false;
     for host in cluster.etcd_hosts.split(',') {
-        let Ok(leader) = leader_endpoint(&client, host, cluster.scope, dcs).await else {
-            continue;
+        let leader = match leader_endpoint(&client, host, cluster.scope, dcs).await {
+            Ok(Some(leader)) => leader,
+            Ok(None) => {
+                leaderless = true;
+                continue;
+            }
+            Err(_) => continue,
         };
+        named = true;
         let mut answers = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let answer = roles_carry(&leader, cluster, candidate).await.ok();
@@ -82,7 +92,11 @@ pub async fn ask_leader(
             return LeaderAnswer::CarriesNone;
         }
     }
-    LeaderAnswer::Silent
+    if leaderless && !named {
+        LeaderAnswer::NoLeader
+    } else {
+        LeaderAnswer::Silent
+    }
 }
 
 /// Ask etcd, then the leader, about one password.
@@ -102,7 +116,7 @@ pub async fn ask_cluster(cluster: &Cluster<'_>, password: &str) -> ClusterAnswer
     match ask_leader(cluster, dcs.as_ref(), &[password.to_string()]).await {
         LeaderAnswer::Carries(_) => ClusterAnswer::Carries,
         LeaderAnswer::CarriesNone => ClusterAnswer::Refuses,
-        LeaderAnswer::Silent => ClusterAnswer::Silent,
+        LeaderAnswer::NoLeader | LeaderAnswer::Silent => ClusterAnswer::Silent,
     }
 }
 
@@ -113,15 +127,19 @@ fn carries_none(answers: &[Option<bool>]) -> bool {
 }
 
 /// The leader's Postgres endpoint, as Patroni publishes it in the DCS.
+/// `Ok(None)`: etcd answered the read and holds no leader key.
 async fn leader_endpoint(
     client: &reqwest::Client,
     host: &str,
     scope: &str,
     dcs: Option<&Credential>,
-) -> Result<reqwest::Url> {
+) -> Result<Option<reqwest::Url>> {
     let leader_key = BASE64.encode(format!("/service/{scope}/leader"));
     let response = etcd_range(client, host, &leader_key, dcs).await?;
     let value: serde_json::Value = response.error_for_status()?.json().await?;
+    if names_no_key(&value) {
+        return Ok(None);
+    }
     let leader = String::from_utf8(
         BASE64.decode(value["kvs"][0]["value"].as_str().context("leader absent")?)?,
     )?;
@@ -131,11 +149,17 @@ async fn leader_endpoint(
     let member: serde_json::Value = serde_json::from_slice(
         &BASE64.decode(value["kvs"][0]["value"].as_str().context("member absent")?)?,
     )?;
-    Ok(reqwest::Url::parse(
+    Ok(Some(reqwest::Url::parse(
         member["conn_url"]
             .as_str()
             .context("primary endpoint absent")?,
-    )?)
+    )?))
+}
+
+/// Whether an etcd range response is a real answer that holds no key: the
+/// gateway leaves `kvs` out of an empty result and always sends the header.
+fn names_no_key(range_response: &serde_json::Value) -> bool {
+    range_response["header"].is_object() && range_response.get("kvs").is_none()
 }
 
 /// Whether the leader's three roles carry `password`. `Ok(false)` is the
@@ -211,5 +235,17 @@ mod tests {
         assert!(!carries_none(&[None]));
         // Nothing was asked.
         assert!(!carries_none(&[]));
+    }
+
+    #[test]
+    fn only_an_empty_range_answer_says_there_is_no_leader_key() {
+        let empty = serde_json::json!({"header": {"revision": "7"}});
+        assert!(names_no_key(&empty));
+        let held = serde_json::json!({"header": {"revision": "7"}, "kvs": [{"value": "cGctMQ=="}], "count": "1"});
+        assert!(!names_no_key(&held));
+        // An error body (a refused token, a gateway error) is not an answer.
+        assert!(!names_no_key(
+            &serde_json::json!({"error": "etcdserver: invalid auth token", "code": 16})
+        ));
     }
 }

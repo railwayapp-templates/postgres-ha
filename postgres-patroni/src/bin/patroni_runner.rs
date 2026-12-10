@@ -362,11 +362,12 @@ async fn reconcile_rotation_at_boot(
         .await
     };
     let Ok(LeaderAnswer::Carries(candidate)) = answer else {
-        return Ok(verdict_without_proof(
+        let verdict = verdict_without_proof(
             pending.is_some(),
             matches!(answer, Ok(LeaderAnswer::CarriesNone)),
             role_candidates.contains(&variables_superuser_pass),
-        ));
+        );
+        return Ok(verdict.leaderless_if(matches!(answer, Ok(LeaderAnswer::NoLeader))));
     };
     config.superuser_pass = candidate.clone();
     config.repl_pass = candidate.clone();
@@ -393,8 +394,21 @@ enum VariableVerdict {
     /// adopted, or it is not the one the cluster runs with.
     Settled,
     /// The variables differ from the pin and nothing answered: etcd is
-    /// unreachable, it names no leader, or the leader cannot be reached.
+    /// unreachable, or the leader it names cannot be reached.
     Unanswered,
+    /// The same, and etcd answered that the cluster has no leader.
+    Leaderless,
+}
+
+impl VariableVerdict {
+    /// An unanswered boot whose DCS read said there is no leader.
+    fn leaderless_if(self, dcs_names_no_leader: bool) -> Self {
+        if self == Self::Unanswered && dcs_names_no_leader {
+            Self::Leaderless
+        } else {
+            self
+        }
+    }
 }
 
 /// The verdict of a boot that proved nothing. `variable_refused`: etcd or the
@@ -427,6 +441,13 @@ fn rest_preflight_stops(config: &Config, drift: &[&str]) -> bool {
 
 /// How often a boot that is waiting for the cluster's answer asks again.
 const CLUSTER_ANSWER_POLL: Duration = Duration::from_secs(5);
+
+/// How long a waiting boot lets the cluster go without a leader. The wait
+/// sits ahead of Patroni, so members that all wait cannot elect the leader
+/// they wait for: when every member boots with the same edited variable, the
+/// wait would never end and nothing would name the variable. Past this the
+/// boot goes on to the pre-flights, which stop it with the guidance.
+const LEADERLESS_PATIENCE: Duration = Duration::from_secs(300);
 
 /// Pin what the boot proved. Into PGDATA only when it carries a pin: an empty
 /// PGDATA is about to be cloned over and must stay empty, so there only the
@@ -1712,8 +1733,9 @@ async fn async_main() -> Result<()> {
     // that moment would leave it out until someone redeploys it again. So a
     // boot the cluster has not answered waits for the answer: it adopts the
     // variable once the leader vouches for it, and stops with the guidance
-    // once the leader says otherwise.
-    if variable_verdict == VariableVerdict::Unanswered
+    // once the leader says otherwise, or once etcd has answered for
+    // LEADERLESS_PATIENCE that there is no leader to ask.
+    if variable_verdict != VariableVerdict::Settled
         && rest_preflight_stops(&config, &credential_drift)
     {
         let waiting = format!(
@@ -1728,9 +1750,19 @@ async fn async_main() -> Result<()> {
             context: "credential pre-flight".to_string(),
         });
         let mut asked = 0u32;
-        while variable_verdict == VariableVerdict::Unanswered
+        let mut leaderless_since = None;
+        while variable_verdict != VariableVerdict::Settled
             && rest_preflight_stops(&config, &credential_drift)
         {
+            if variable_verdict != VariableVerdict::Leaderless {
+                leaderless_since = None;
+            } else if leaderless_since
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed()
+                >= LEADERLESS_PATIENCE
+            {
+                break;
+            }
             if asked % 12 == 0 {
                 warn!("{waiting}");
             }
@@ -1742,7 +1774,16 @@ async fn async_main() -> Result<()> {
                 credentials_from_env_requested(),
             );
         }
-        info!("the cluster answered; continuing the boot");
+        if variable_verdict == VariableVerdict::Leaderless {
+            warn!(
+                "etcd answers and the cluster has had no leader for {} minutes, so no member \
+                 can say which password it runs with; the other members may be waiting like \
+                 this one. Going on to the credential checks",
+                LEADERLESS_PATIENCE.as_secs() / 60
+            );
+        } else {
+            info!("the cluster answered; continuing the boot");
+        }
     }
 
     // etcd's root password is fixed when the etcd entrypoint first enables
@@ -2433,6 +2474,20 @@ mod tests {
         // the coordinator.
         assert_eq!(
             verdict_without_proof(true, false, true),
+            VariableVerdict::Settled
+        );
+        // etcd answered that there is no leader: still unanswered, but a wait
+        // that every member may share, so it is the one with a limit.
+        assert_eq!(
+            VariableVerdict::Unanswered.leaderless_if(true),
+            VariableVerdict::Leaderless
+        );
+        assert_eq!(
+            VariableVerdict::Unanswered.leaderless_if(false),
+            VariableVerdict::Unanswered
+        );
+        assert_eq!(
+            VariableVerdict::Settled.leaderless_if(true),
             VariableVerdict::Settled
         );
     }
