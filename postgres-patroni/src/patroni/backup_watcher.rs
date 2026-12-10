@@ -2999,11 +2999,24 @@ fn decide_action(data_dir: &str, config: &WatcherConfig, stats: &ArchiverStats) 
     }
 
     Action::None {
-        reason: format!(
-            "all gates clean (last_full={last_full}, last_diff={:?}, failed={}, last_full_failed={last_full_failed})",
-            last_diff, stats.failed_count
-        ),
+        reason: all_gates_clean_reason(last_full, last_diff, stats.failed_count, last_full_failed),
     }
+}
+
+/// The reason logged when an iteration has nothing to do. The two counters
+/// are `pg_stat_archiver.failed_count` now and at the last full backup, and
+/// are named for that: printed as `failed=` and `last_full_failed=` they read
+/// as failed backups. The text up to `last_full=` is matched by the PITR
+/// monitor's noise filter and stays as it is.
+fn all_gates_clean_reason(
+    last_full: i64,
+    last_diff: Option<i64>,
+    archive_failures: i64,
+    archive_failures_at_last_full: i64,
+) -> String {
+    format!(
+        "all gates clean (last_full={last_full}, last_diff={last_diff:?}, wal_archive_failures={archive_failures}, wal_archive_failures_at_last_full={archive_failures_at_last_full})"
+    )
 }
 
 // ---- Backup stall watchdog ------------------------------------------------
@@ -3513,6 +3526,17 @@ mod tests {
         Coordinator, LeaderProbe, WatcherMode, REPO_PATH_MARKER, STATE_FILENAME,
     };
     use std::fs;
+
+    #[test]
+    fn all_gates_clean_reason_names_the_counters_as_wal_archive_failures() {
+        let reason = super::all_gates_clean_reason(1_796_278_500, Some(1_796_364_900), 5, 5);
+        // The PITR monitor filters this line by its opening.
+        assert!(reason.starts_with("all gates clean (last_full=1796278500, "));
+        assert!(reason.contains("wal_archive_failures=5, wal_archive_failures_at_last_full=5"));
+        // As `failed=5, last_full_failed=5` it read as five failed full backups.
+        assert!(!reason.contains(" failed="));
+        assert!(!reason.contains("last_full_failed="));
+    }
 
     #[test]
     fn legacy_state_field_names_are_renamed_once_and_a_populated_new_key_wins() {
