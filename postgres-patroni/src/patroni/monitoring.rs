@@ -433,6 +433,9 @@ pub async fn run_monitoring_loop(
     // Armed while Patroni rebuilds this member's data directory with the
     // container already past startup — see `reclone_still_progressing`.
     let mut reclone: Option<RecloneWatch> = None;
+    // Armed while Patroni itself is stopping or starting Postgres — see
+    // `postgres_transition_within_budget`.
+    let mut transition: Option<TransitionWatch> = None;
     let pg_control = format!("{}/global/pg_control", config.data_dir);
     info!(
         interval = config.health_check_interval,
@@ -477,6 +480,7 @@ pub async fn run_monitoring_loop(
                     }
                     failures = 0;
                     reclone = None;
+                    transition = None;
                 } else if !Path::new(&pg_control).exists()
                     && reclone_still_progressing(
                         &mut reclone,
@@ -493,6 +497,26 @@ pub async fn run_monitoring_loop(
                     // pg_basebackup mid-stream and leave the control-less
                     // pgdata the startup gate above exists to avoid, so a
                     // clone that keeps landing bytes is not a failure.
+                    failures = 0;
+                } else if postgres_transition_within_budget(
+                    &mut transition,
+                    match patroni_client.as_ref() {
+                        Some(c) => fetch_patroni_state(c).await,
+                        None => None,
+                    }
+                    .as_deref(),
+                    config.health_check_interval,
+                    config.max_startup_timeout,
+                ) {
+                    // /health is 503 for as long as Postgres is down, and a
+                    // switchover's demote takes it down on purpose: stop,
+                    // then start as a replica. On a slow disk, or with a
+                    // walsender that will not finish, the stop alone outlasts
+                    // three checks, and exiting here kills Postgres
+                    // mid-shutdown: crash recovery and
+                    // pg_rewind on the old primary, and a leader key that
+                    // can outlive the kill. Patroni answering with a state
+                    // it is driving is not a hung Patroni.
                     failures = 0;
                 } else {
                     failures += 1;
@@ -841,6 +865,45 @@ fn reclone_still_progressing(
     w.stalled_secs < max_stall_secs
 }
 
+/// Clock for a stop or start of Postgres that Patroni is driving.
+#[derive(Debug)]
+struct TransitionWatch {
+    waited_secs: u64,
+}
+
+/// What `/patroni` reports as `state` while Patroni is taking Postgres down or
+/// bringing it up: a switchover's demote, a restart, the start after a stop.
+/// The failed states (`start failed`, `stop failed`, `crashed`) are left out
+/// on purpose, and so is `running`: those still count as failed checks.
+const PATRONI_TRANSITION_STATES: [&str; 4] = ["stopping", "stopped", "starting", "restarting"];
+
+/// One steady-state poll that failed its health check with pg_control on
+/// disk. True while Patroni answers its REST API with a state it is driving
+/// and that has lasted less than `budget_secs` since the last healthy check,
+/// the budget the startup gate gives a start. False when Patroni does not
+/// answer or reports anything else, and once the budget is spent, after which
+/// the caller counts failed checks again and exits for recovery. Unit-tested.
+fn postgres_transition_within_budget(
+    watch: &mut Option<TransitionWatch>,
+    state: Option<&str>,
+    tick_secs: u64,
+    budget_secs: u64,
+) -> bool {
+    let Some(state) = state.filter(|s| PATRONI_TRANSITION_STATES.contains(s)) else {
+        return false;
+    };
+    let Some(w) = watch else {
+        info!(
+            state,
+            "Patroni is alive and is stopping or starting Postgres; failed health checks do not count while it does"
+        );
+        *watch = Some(TransitionWatch { waited_secs: 0 });
+        return true;
+    };
+    w.waited_secs += tick_secs;
+    w.waited_secs < budget_secs
+}
+
 /// Outcome of one 5s startup poll. Pure so the progress-gated timeout is
 /// unit-testable without spinning Patroni.
 #[derive(Debug, PartialEq, Eq)]
@@ -990,10 +1053,97 @@ async fn fetch_patroni_xlog_position(client: &reqwest::Client) -> Option<i64> {
     }
 }
 
+/// Best-effort read of the Postgres state this node's Patroni reports
+/// (`/patroni`, same body on 200 and 503). None when Patroni does not answer
+/// within the client's timeout or the body does not parse.
+async fn fetch_patroni_state(client: &reqwest::Client) -> Option<String> {
+    let resp = client
+        .get("http://localhost:8008/patroni")
+        .send()
+        .await
+        .ok()?;
+    let body = resp.text().await.ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    v.get("state")?.as_str().map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::patroni::rest::test_support::{capture_one_request, header_value, ENV_LOCK};
+
+    #[test]
+    fn a_stop_or_start_patroni_is_driving_does_not_count_until_its_budget_is_spent() {
+        // What a switchover's demote reports, in order, on a slow disk.
+        let mut watch = None;
+        for state in ["stopping", "stopping", "stopped", "starting", "restarting"] {
+            assert!(postgres_transition_within_budget(
+                &mut watch,
+                Some(state),
+                5,
+                1800
+            ));
+        }
+        // 5 checks in, 20 s on the clock: the first one arms the watch.
+        assert_eq!(watch.as_ref().map(|w| w.waited_secs), Some(20));
+
+        // The budget is the whole stretch since the last healthy check.
+        let mut watch = None;
+        assert!(postgres_transition_within_budget(
+            &mut watch,
+            Some("stopping"),
+            5,
+            15
+        ));
+        assert!(postgres_transition_within_budget(
+            &mut watch,
+            Some("stopping"),
+            5,
+            15
+        ));
+        assert!(postgres_transition_within_budget(
+            &mut watch,
+            Some("stopping"),
+            5,
+            15
+        ));
+        assert!(!postgres_transition_within_budget(
+            &mut watch,
+            Some("stopping"),
+            5,
+            15
+        ));
+    }
+
+    #[test]
+    fn a_patroni_that_does_not_answer_or_reports_a_failure_still_counts() {
+        for state in [
+            None,
+            Some("running"),
+            Some("start failed"),
+            Some("stop failed"),
+            Some("restart failed"),
+            Some("crashed"),
+        ] {
+            let mut watch = None;
+            assert!(!postgres_transition_within_budget(
+                &mut watch, state, 5, 1800
+            ));
+            assert!(watch.is_none());
+        }
+        // A silent check in the middle of a stop counts, and the clock holds.
+        let mut watch = None;
+        assert!(postgres_transition_within_budget(
+            &mut watch,
+            Some("stopping"),
+            5,
+            1800
+        ));
+        assert!(!postgres_transition_within_budget(
+            &mut watch, None, 5, 1800
+        ));
+        assert_eq!(watch.as_ref().map(|w| w.waited_secs), Some(0));
+    }
 
     #[tokio::test]
     async fn reissue_client_presents_the_members_rest_credential() {

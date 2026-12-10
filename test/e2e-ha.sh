@@ -3650,6 +3650,92 @@ t_ha_reclone_of_running_replica_outlasts_health_loop() {
   teardown_scope "$scope"
 }
 
+# A switchover demotes the old leader: Patroni stops Postgres and starts it
+# again as a replica, and answers /health with 503 for as long as that takes.
+# On a slow disk the stop alone outlasts the wrapper's three health checks
+# 5 s apart, and the wrapper used to exit there: Postgres killed mid-shutdown,
+# crash recovery and pg_rewind on the old leader, and a switchover Patroni
+# reported as failed. The stop here is held open without a slow disk: the
+# third member is frozen, so the leader's walsender for it waits out
+# wal_sender_timeout (60 s) before Postgres can finish shutting down.
+t_ha_slow_demote_outlasts_health_loop() {
+  local t=t_ha_slow_demote_outlasts_health_loop
+  local scope=t-slowdemote-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  local n1 n2 n3
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || {
+    ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+  }
+  wait_for_replication "$scope" 2 240 || {
+    ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  }
+  local candidate="" frozen="" c
+  for c in "$n1" "$n2" "$n3"; do
+    [ "$c" = "$leader" ] && continue
+    if [ -z "$candidate" ]; then candidate="$c"; else frozen="$c"; fi
+  done
+  # Only the steady-state loop is under test.
+  wait_for_log_line "$leader" "Health monitoring active" 240 || {
+    ko "$t" "$leader never reached steady state"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  }
+
+  docker pause "$frozen" >/dev/null || {
+    ko "$t" "could not freeze $frozen"; teardown_scope "$scope"; return
+  }
+  # WAL the frozen member has not confirmed, so its walsender is not caught up.
+  psql_leader "$leader" -c "CREATE TABLE slow_demote AS SELECT generate_series(1, 1000) AS n" >/dev/null 2>&1
+
+  local old_leader="$leader" started; started=$(date +%s)
+  # patronictl reports on the demote it waits for; the new leader is the proof.
+  docker exec "$old_leader" patronictl -c /etc/patroni/patroni.yml switchover "$scope" \
+    --leader "$old_leader" --candidate "$candidate" --force >/dev/null 2>&1 || true
+
+  # How long the old leader's Patroni answered anything but 200 on /health.
+  local down_secs=0 back=0 code deadline=$((started + 240))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(docker inspect -f '{{.State.Running}}' "$old_leader" 2>/dev/null)" = "true" ] || break
+    code=$(docker exec "$old_leader" curl -s -o /dev/null -m 3 -w '%{http_code}' http://localhost:8008/health 2>/dev/null)
+    if [ "$code" = "200" ]; then
+      if [ "$down_secs" -ne 0 ]; then back=1; break; fi
+    else
+      down_secs=$(($(date +%s) - started))
+    fi
+    sleep 1
+  done
+  docker unpause "$frozen" >/dev/null 2>&1
+
+  if logs_contain "$old_leader" "Patroni unresponsive - exiting" \
+     || [ "$(docker inspect -f '{{.State.Running}}' "$old_leader" 2>/dev/null)" != "true" ]; then
+    ko "$t" "the health loop exited during the demote and killed Postgres mid-shutdown"
+    fail_dump "$t" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  if [ "$back" -ne 1 ]; then
+    ko "$t" "$old_leader was not healthy again 240 s after the switchover"
+    fail_dump "$t" "$old_leader" "$candidate"; teardown_scope "$scope"; return
+  fi
+  if [ "$down_secs" -lt 20 ]; then
+    ko "$t" "the demote took ${down_secs}s, too short to cross the 15 s the health loop used to allow; the run proves nothing"
+    teardown_scope "$scope"; return
+  fi
+  leader=$(wait_for_new_leader "$old_leader" 60 "$n1" "$n2" "$n3") || {
+    ko "$t" "no new leader after the switchover"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+  }
+  if logs_contain "$old_leader" "crash recovery"; then
+    ko "$t" "$old_leader went through crash recovery: its shutdown was not clean"
+    fail_dump "$t" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  wait_for_replication "$scope" 2 180 || {
+    ko "$t" "$old_leader and $frozen were not both streaming from $leader"
+    fail_dump "$t" "$old_leader" "$leader"; teardown_scope "$scope"; return
+  }
+
+  ok "$t"
+  note "old leader=$old_leader demoted over ${down_secs}s without /health 200, container never exited, new leader=$leader"
+  teardown_scope "$scope"
+}
+
 # The reseed contract, end to end. The HA workflow writes {"phase":"reseed"}
 # onto each replica's volume before pausing failover; after the leader is
 # upgraded the replica is repinned and redeployed, and THAT boot rebuilds it:
@@ -9176,6 +9262,7 @@ ALL_TESTS=(
   t_ha_runtime_refused_while_job_locked
   t_ha_selfheal_stands_down_during_upgrade
   t_ha_reclone_of_running_replica_outlasts_health_loop
+  t_ha_slow_demote_outlasts_health_loop
   # reseed marker: the boot that rebuilds a replica across majors, and the
   # refusal when the wipe would run without a live clone source
   t_ha_reseed_marker_reclone
