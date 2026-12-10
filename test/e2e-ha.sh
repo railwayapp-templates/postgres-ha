@@ -7574,6 +7574,104 @@ t_ha_password_edit_stops_member_rest_only() {
   teardown_scope "$scope"
 }
 
+# The same edit on every member at once, etcd still not checking the password:
+# "edit POSTGRES_PASSWORD" redeploys all three. Nobody is left to say which
+# password the cluster runs with, and members that wait for a leader ahead of
+# Patroni cannot elect one. Each waits while the cluster might still answer,
+# then stops with the guidance once etcd has said for five minutes that there
+# is no leader. Restoring the value brings the cluster and its data back.
+t_ha_password_edit_on_every_member_stops_with_guidance() {
+  local t=t_ha_password_edit_on_every_member_stops_with_guidance
+  local scope=t-pwedit-all-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts" -e "PATRONI_RESTAPI_PASSWORD=test")
+
+  local leader n
+  leader=$(wait_for_leader "$scope" 300) || {
+    ko "$t" "no leader elected with REST authentication enabled"
+    fail_dump "$t" "$n1" "$n2" "$n3" "${scope}-etcd-1"
+    teardown_scope "$scope"; return
+  }
+  if ! wait_for_replication "$scope" 2 300; then
+    ko "$t" "replicas did not stream with REST authentication enabled"
+    fail_dump "$t" "$leader" "${scope}-etcd-1"
+    teardown_scope "$scope"; return
+  fi
+  if ! docker exec -u postgres "$leader" psql -tAc \
+      "CREATE TABLE kept (v text); INSERT INTO kept VALUES ('before the edit');" >/dev/null 2>&1; then
+    ko "$t" "seed write refused"
+    teardown_scope "$scope"; return
+  fi
+
+  log "recreating all three members with an edited password variable (etcd authentication off)"
+  docker rm -f "$n1" "$n2" "$n3" >/dev/null 2>&1
+  for n in "$n1" "$n2" "$n3"; do
+    run_patroni_node "$scope" "$etcd_hosts" "$n" \
+      -e "POSTGRES_PASSWORD=edited" \
+      -e "PATRONI_SUPERUSER_PASSWORD=edited" \
+      -e "PATRONI_RESTAPI_PASSWORD=edited"
+  done
+
+  # The leader key outlives the old leader by its TTL, then the five minutes.
+  local deadline=$(($(date +%s) + 540)) running=3
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    running=0
+    for n in "$n1" "$n2" "$n3"; do
+      [ "$(docker inspect -f '{{.State.Running}}' "$n" 2>/dev/null)" = "true" ] && running=$((running + 1))
+    done
+    [ "$running" -eq 0 ] && break
+    sleep 5
+  done
+  if [ "$running" -ne 0 ]; then
+    ko "$t" "$running of 3 members still wait for a leader that none of them can become"
+    fail_dump "$t" "$n1" "$n2" "$n3"
+    teardown_scope "$scope"; return
+  fi
+  for n in "$n1" "$n2" "$n3"; do
+    if [ "$(docker inspect -f '{{.State.ExitCode}}' "$n" 2>/dev/null)" = "0" ]; then
+      ko "$t" "$n exited 0 with a diverged REST credential (want a failure)"
+      fail_dump "$t" "$n"
+      teardown_scope "$scope"; return
+    fi
+    if ! logs_contain "$n" "waiting for its answer before starting Patroni"; then
+      ko "$t" "$n stopped without first waiting for the cluster's answer"
+      fail_dump "$t" "$n"
+      teardown_scope "$scope"; return
+    fi
+    if ! logs_contain "$n" "the cluster has had no leader for 5 minutes"; then
+      ko "$t" "$n stopped without saying the cluster had no leader"
+      fail_dump "$t" "$n"
+      teardown_scope "$scope"; return
+    fi
+    if ! logs_contain "$n" "restore the previous value of the edited variable and redeploy this member"; then
+      ko "$t" "$n stopped without the guidance"
+      fail_dump "$t" "$n"
+      teardown_scope "$scope"; return
+    fi
+  done
+
+  log "recreating all three members with the original password variables"
+  for n in "$n1" "$n2" "$n3"; do
+    run_patroni_node "$scope" "$etcd_hosts" "$n" -e "PATRONI_RESTAPI_PASSWORD=test"
+  done
+  leader=$(wait_for_leader "$scope" 300) || {
+    ko "$t" "no leader after the variable was restored"
+    fail_dump "$t" "$n1" "$n2" "$n3"
+    teardown_scope "$scope"; return
+  }
+  local kept
+  kept=$(docker exec -u postgres "$leader" psql -tAc "SELECT v FROM kept;" 2>&1)
+  if [ "$kept" != "before the edit" ]; then
+    ko "$t" "the row written before the edit is not there after the restore (got: $kept)"
+    fail_dump "$t" "$leader"
+    teardown_scope "$scope"; return
+  fi
+
+  ok "$t"
+  note "all three stopped with the guidance after the leaderless wait; leader $leader and the data came back once the variable was restored"
+  teardown_scope "$scope"
+}
+
 # A member added to a running cluster with control-plane authentication on
 # (etcd RBAC + Patroni REST auth) must authenticate to etcd with the same
 # credential its peers use, clone from the leader, stream, and enforce the
@@ -9443,6 +9541,7 @@ ALL_TESTS=(
   t_ha_restapi_auth_unenforced_still_sends_credential
   t_ha_password_edit_stops_member_with_guidance
   t_ha_password_edit_stops_member_rest_only
+  t_ha_password_edit_on_every_member_stops_with_guidance
   t_ha_scale_up_joins_authenticated_cluster
   # a member away during a password rotation comes back on the new password
   t_ha_returning_member_adopts_rotated_password
