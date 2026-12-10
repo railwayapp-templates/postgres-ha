@@ -16,6 +16,7 @@ mod exit_history;
 mod health;
 pub mod log_relay;
 mod monitoring;
+mod page_cache;
 pub mod preload;
 mod reconcile;
 pub mod rest;

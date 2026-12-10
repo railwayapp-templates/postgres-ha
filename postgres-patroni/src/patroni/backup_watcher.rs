@@ -95,6 +95,7 @@
 //! cache that survives restarts. pgBackRest's stanza locks prevent
 //! concurrent backups across nodes.
 
+use super::page_cache;
 use anyhow::Result;
 use std::env;
 use std::fs;
@@ -3223,6 +3224,27 @@ async fn run_backup_supervised(
     }
 }
 
+/// Drop the page cache a full backup filled, keeping what was cached before
+/// it started, and log what the container's page cache came down to.
+async fn release_backup_page_cache(snapshot: page_cache::Snapshot) {
+    let before = page_cache::cgroup_file_bytes();
+    let released = match tokio::task::spawn_blocking(move || page_cache::release(&snapshot)).await {
+        Ok(released) => released,
+        Err(e) => {
+            warn!(error = %e, "pgbackrest-watcher: could not release the page cache the full backup filled");
+            return;
+        }
+    };
+    let after = page_cache::cgroup_file_bytes();
+    info!(
+        files = released.files,
+        released_mib = released.bytes >> 20,
+        page_cache_before_mib = ?before.map(|b| b >> 20),
+        page_cache_after_mib = ?after.map(|b| b >> 20),
+        "pgbackrest-watcher: released the page cache the full backup filled"
+    );
+}
+
 /// Run `pgbackrest backup --type=<type>` and apply the post-success
 /// bookkeeping (state-file timestamps, gap-recovery state clear on a
 /// full, PITR anchor emit). Returns `true` if the backup succeeded so
@@ -3254,6 +3276,18 @@ async fn run_backup(
     // own explicit, non-gating step below, only after the backup is
     // confirmed to have actually succeeded. Mirrors postgres-ssl's
     // `pgbackrest-backup-watcher.sh` fix.
+    // A full reads the whole data directory through the page cache, and the
+    // container is metered with those pages until they are dropped. A diff
+    // reads what changed since the full and is left alone.
+    let cache_before = if backup_type == "full" {
+        let root = PathBuf::from(data_dir);
+        tokio::task::spawn_blocking(move || page_cache::snapshot(&root))
+            .await
+            .ok()
+    } else {
+        None
+    };
+
     let mut res = run_backup_supervised(backup_type, &config.stall).await;
 
     // Exit 55 = FileMissingError: backup.info absent — stanza was never
@@ -3274,6 +3308,12 @@ async fn run_backup(
             Err(e) => warn!(error = %e, "pgbackrest-watcher: stanza-create invocation failed"),
         }
         res = run_backup_supervised(backup_type, &config.stall).await;
+    }
+
+    // Whether or not the backup succeeded: a full that failed halfway read
+    // its half all the same.
+    if let Some(snapshot) = cache_before {
+        release_backup_page_cache(snapshot).await;
     }
 
     match res {
