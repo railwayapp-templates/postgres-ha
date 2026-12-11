@@ -971,6 +971,17 @@ verifying the member. The CA is replaced only when it is missing, damaged or
 within 30 days of expiry. `SSL_CERT_DAYS` (820) and `SSL_CA_DAYS` (3650) set
 the lifetimes.
 
+**Your own certificates.** To serve a certificate from your own CA, replace
+`root.crt`, `server.crt` and `server.key` in that directory on every member
+(owned by `postgres`, the key with mode 600) and leave the CA's private key
+off the member. A member that finds a chain from a CA the image did not
+create, with no key to sign under it, keeps the three files as they are and
+says so on every boot. The names in that certificate are yours to manage:
+`SSL_CERT_EXTRA_SANS` and the domains above are not added to it. The image
+takes over again, with a new CA of its own, once the server certificate is
+within 30 days of expiry or stops verifying against `root.crt`, so renew it
+before then.
+
 **Verifying through HAProxy.** HAProxy and the TCP proxy forward bytes, so a
 client that connects to HAProxy ends its TLS session at whichever member is
 the primary. For `sslmode=verify-full` through HAProxy's hostnames:
