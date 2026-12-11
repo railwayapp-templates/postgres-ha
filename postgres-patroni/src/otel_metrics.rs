@@ -26,6 +26,7 @@ use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
@@ -218,29 +219,84 @@ pub fn spawn() {
     });
 }
 
+/// The meter provider and the instruments the loop records into.
+struct Instruments {
+    provider: SdkMeterProvider,
+    /// Set when these are replaced: see `Logged`.
+    retired: Arc<AtomicBool>,
+    counters: Vec<Counter<u64>>,
+    archived: Counter<u64>,
+    failed: Counter<u64>,
+}
+
+impl Instruments {
+    fn new<E: PushMetricExporter>(exporter: E, snapshot: &Arc<Mutex<Snapshot>>) -> Self {
+        let retired = Arc::new(AtomicBool::new(false));
+        let reader = PeriodicReader::builder(Logged {
+            inner: exporter,
+            last_error: Mutex::new(None),
+            retired: retired.clone(),
+        })
+        .with_interval(NEVER)
+        .build();
+        let provider = SdkMeterProvider::builder().with_reader(reader).build();
+        let meter = provider.meter(env!("CARGO_PKG_NAME"));
+        observe_snapshot(&meter, snapshot);
+        let counters = COUNTERS
+            .iter()
+            .map(|(_, name, unit)| meter.u64_counter(*name).with_unit(*unit).build())
+            .collect();
+        let files = |name| meter.u64_counter(name).with_unit("{file}").build();
+        Self {
+            retired,
+            counters,
+            archived: files("postgresql.archiver.archived"),
+            failed: files("postgresql.archiver.failed"),
+            provider,
+        }
+    }
+
+    /// Starts over, on a new provider over `exporter`, when a database the
+    /// previous read reported is gone from `read`. The SDK keeps exporting,
+    /// at its last value, every database a sum such as `postgresql.db_size`
+    /// was ever given; only a new provider forgets one. Nothing is lost with
+    /// the old one: the flush after the previous read sent all it held.
+    fn follow<E: PushMetricExporter>(
+        &mut self,
+        read: &Snapshot,
+        snapshot: &Arc<Mutex<Snapshot>>,
+        exporter: impl FnOnce() -> anyhow::Result<E>,
+    ) -> anyhow::Result<()> {
+        let lost = match snapshot.lock() {
+            Ok(before) => lost_a_database(&before, read),
+            Err(_) => false,
+        };
+        if lost {
+            let new = Self::new(exporter()?, snapshot);
+            self.retired.store(true, Ordering::Relaxed);
+            *self = new;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a database `before` reported is missing from `now`: dropped,
+/// renamed, or closed to connections.
+fn lost_a_database(before: &Snapshot, now: &Snapshot) -> bool {
+    let still_there = |name: &str| now.databases.iter().any(|d| d.name == name);
+    before.databases.iter().any(|d| !still_there(&d.name))
+}
+
 async fn run(config: Config) -> anyhow::Result<()> {
-    let exporter = MetricExporter::builder()
-        .with_http()
-        .with_temporality(config.temporality)
-        .build()
-        .context("build the OTLP exporter")?;
-    let reader = PeriodicReader::builder(Logged {
-        inner: exporter,
-        last_error: Mutex::new(None),
-    })
-    .with_interval(NEVER)
-    .build();
-    let provider = SdkMeterProvider::builder().with_reader(reader).build();
-    let meter = provider.meter(env!("CARGO_PKG_NAME"));
+    let exporter = || {
+        MetricExporter::builder()
+            .with_http()
+            .with_temporality(config.temporality)
+            .build()
+            .context("build the OTLP exporter")
+    };
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
-    observe_snapshot(&meter, &snapshot);
-    let counters: Vec<Counter<u64>> = COUNTERS
-        .iter()
-        .map(|(_, name, unit)| meter.u64_counter(*name).with_unit(*unit).build())
-        .collect();
-    let files = |name| meter.u64_counter(name).with_unit("{file}").build();
-    let archived = files("postgresql.archiver.archived");
-    let failed = files("postgresql.archiver.failed");
+    let mut instruments = Instruments::new(exporter()?, &snapshot);
     info!(
         interval_secs = config.interval.as_secs(),
         "{PREFIX}: exporting Postgres metrics over OTLP"
@@ -273,14 +329,16 @@ async fn run(config: Config) -> anyhow::Result<()> {
             info!("{PREFIX}: reading pg_stat_database again");
         }
         failing = false;
+        instruments.follow(&read, &snapshot, exporter)?;
         for (database, increase) in increases(&before, &read.databases) {
             let attributes = [KeyValue::new(DATABASE, database.to_string())];
-            for (counter, by) in counters.iter().zip(increase) {
+            for (counter, by) in instruments.counters.iter().zip(increase) {
                 counter.add(by, &attributes);
             }
         }
         before = read.databases.iter().map(|d| (d.oid, d.totals)).collect();
         if let (Some(before), Some(now)) = (archiver_before, read.archiver) {
+            let (archived, failed) = (&instruments.archived, &instruments.failed);
             archived.add(increase(before.archived, now.archived), &[]);
             failed.add(increase(before.failed, now.failed), &[]);
         }
@@ -290,7 +348,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         }
         // The flush blocks on the reader's thread; the outcome is logged by
         // the exporter.
-        let flush = provider.clone();
+        let flush = instruments.provider.clone();
         let _ = tokio::task::spawn_blocking(move || flush.force_flush()).await;
     }
 }
@@ -457,9 +515,10 @@ fn lock_counts(read: &Snapshot) -> Points<i64> {
     read.locks.iter().map(point).collect()
 }
 
-/// The instruments that report the latest read as it is. What is no longer
-/// there (a dropped database, a standby that left) stops being reported.
-/// Values that add up across their attribute are sums, the rest gauges.
+/// The instruments that report the latest read as it is. Values that add up
+/// across their attribute are sums, the rest gauges. A gauge stops reporting
+/// what is no longer there (a standby that left); a sum does not, hence
+/// `Instruments::follow`.
 fn observe_snapshot(meter: &Meter, snapshot: &Arc<Mutex<Snapshot>>) {
     let sum = |name: &'static str, unit: &'static str, points| {
         meter
@@ -522,14 +581,20 @@ fn observe_snapshot(meter: &Meter, snapshot: &Arc<Mutex<Snapshot>>) {
 }
 
 /// The OTLP exporter, logging each change in its outcome: the reader reports
-/// a failed export without saying why.
-struct Logged {
-    inner: MetricExporter,
+/// a failed export without saying why. Once `retired` it sends nothing: a
+/// provider exports one last time as it shuts down, and what that carries is
+/// the previous export again, lost database included.
+struct Logged<E> {
+    inner: E,
     last_error: Mutex<Option<String>>,
+    retired: Arc<AtomicBool>,
 }
 
-impl PushMetricExporter for Logged {
+impl<E: PushMetricExporter> PushMetricExporter for Logged<E> {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        if self.retired.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let result = self.inner.export(metrics).await;
         let error = result.as_ref().err().map(ToString::to_string);
         if let Ok(mut last) = self.last_error.lock() {
@@ -562,6 +627,7 @@ impl PushMetricExporter for Logged {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 
     fn config(vars: &[(&str, &str)]) -> Option<Config> {
         Config::from_vars(|name| {
@@ -684,6 +750,71 @@ mod tests {
         );
         // Dropped and created again under the same name: another oid.
         assert!(increases(&before, &[database(6, "old", 500)]).is_empty());
+    }
+
+    /// Keeps, per export, the database names under `postgresql.db_size`.
+    struct Capture(Arc<Mutex<Vec<Vec<String>>>>);
+
+    impl PushMetricExporter for Capture {
+        async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+            let mut names = Vec::new();
+            for metric in metrics.scope_metrics().flat_map(|scope| scope.metrics()) {
+                let AggregatedMetrics::I64(MetricData::Sum(sum)) = metric.data() else {
+                    continue;
+                };
+                if metric.name() == "postgresql.db_size" {
+                    let attributes = sum.data_points().flat_map(|point| point.attributes());
+                    names.extend(attributes.map(|a| a.value.as_str().into_owned()));
+                }
+            }
+            names.sort();
+            self.0.lock().unwrap().push(names);
+            Ok(())
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn temporality(&self) -> Temporality {
+            Temporality::Delta
+        }
+    }
+
+    #[test]
+    fn a_dropped_or_renamed_database_leaves_the_exports() {
+        let exports = Arc::new(Mutex::new(Vec::new()));
+        let capture = || Ok(Capture(exports.clone()));
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let mut instruments = Instruments::new(capture().unwrap(), &snapshot);
+        // What the loop does with each read.
+        let mut export = |databases: &[(u32, &str)]| {
+            let read = Snapshot {
+                databases: databases.iter().map(|(o, n)| database(*o, n, 0)).collect(),
+                ..Snapshot::default()
+            };
+            instruments.follow(&read, &snapshot, capture).unwrap();
+            *snapshot.lock().unwrap() = read;
+            instruments.provider.force_flush().unwrap();
+        };
+        export(&[(5, "railway"), (9, "scratch")]);
+        export(&[(5, "railway")]);
+        export(&[(5, "railway"), (12, "old")]);
+        export(&[(5, "railway"), (12, "new")]);
+        // One export per read, none from the instruments that were replaced.
+        assert_eq!(
+            *exports.lock().unwrap(),
+            [
+                vec!["railway", "scratch"],
+                vec!["railway"],
+                vec!["old", "railway"],
+                vec!["new", "railway"],
+            ]
+        );
     }
 
     #[test]

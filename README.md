@@ -666,6 +666,10 @@ first 100 by oid) with the name in `postgresql.database.name`:
   `postgresql.database.xid_age` (transactions since the last freeze, the
   distance covered toward wraparound)
 
+A database that is dropped or renamed is gone from the next export. The
+exporter starts its instruments over to make that so; with cumulative
+temporality the counters then count from zero again, as after a restart.
+
 and for the server:
 
 - `postgresql.database.count`, `postgresql.connection.max`
