@@ -141,15 +141,23 @@ ARG APT_REFRESH=none
 # minor, the build made for it on a pinned older minor.
 # pgdg-archive: PGDG's index keeps the three newest builds of a package and
 # prunes the rest. On 2026-12-09 that removed the last PostGIS build an older
-# minor can load, and every pinned minor tag stopped building. The archive
-# repository keeps every build ever published, so it is added for the PostGIS
-# pick only: after the OS upgrade, which must not see it, and removed again
-# before the layer ends. If it cannot be fetched, the pick falls back to what
-# the live index offers.
+# minor can load, and every pinned minor tag stopped building. On 2026-12-11
+# it removed the last pgvector 0.8 build an older minor can install: the
+# pinned minors of 15, 16 and 18 stopped building and those of 17 took
+# Debian's own pgvector 0.8.0. The archive repository keeps every build ever
+# published, so it is added for every pick: after the OS upgrade, which must
+# not see it, and removed again before the layer ends. It is served over
+# https, hence ca-certificates first. If it cannot be fetched, the picks fall
+# back to what the live index offers.
 COPY --chmod=755 postgres-patroni/postgis-newest-loadable.sh /usr/local/bin/postgis-newest-loadable.sh
 RUN echo "refresh key: ${APT_REFRESH}" \
     && apt-mark hold "postgresql-${POSTGRES_VERSION}" "postgresql-client-${POSTGRES_VERSION}" \
     && apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && sed -E 's#https?://apt\.postgresql\.org#https://apt-archive.postgresql.org#; s#-pgdg main.*#-pgdg-archive main#' \
+         /etc/apt/sources.list.d/pgdg.list > /etc/apt/sources.list.d/pgdg-archive.list \
+    && grep -q 'apt-archive\.postgresql\.org.*-pgdg-archive main$' /etc/apt/sources.list.d/pgdg-archive.list \
+    && apt-get update \
     && newest_installable() { \
          for v in $(apt-cache madison "$1" | awk -F'|' '{gsub(/ /, "", $2); if (!seen[$2]++) print $2}'); do \
            case "$v" in $2) ;; *) continue ;; esac; \
@@ -173,10 +181,6 @@ RUN echo "refresh key: ${APT_REFRESH}" \
     "${PGVECTOR_PKG}" \
     "${PGAUDIT_PKG}" \
     "${PG_CRON_PKG}" \
-    && sed -E 's#https?://apt\.postgresql\.org#https://apt-archive.postgresql.org#; s#-pgdg main.*#-pgdg-archive main#' \
-         /etc/apt/sources.list.d/pgdg.list > /etc/apt/sources.list.d/pgdg-archive.list \
-    && grep -q 'apt-archive\.postgresql\.org.*-pgdg-archive main$' /etc/apt/sources.list.d/pgdg-archive.list \
-    && apt-get update \
     && POSTGIS_VERSION="$(postgis-newest-loadable.sh "${POSTGRES_VERSION}" "${POSTGIS_PKG_VERSION}")" \
     && echo "postgis: postgresql-${POSTGRES_VERSION}-postgis-3=${POSTGIS_VERSION}" \
     && rm /etc/apt/sources.list.d/pgdg-archive.list \
