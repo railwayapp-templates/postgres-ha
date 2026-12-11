@@ -9269,6 +9269,77 @@ t_ha_ssl_member_certificate_names_and_keeps_ca() {
   docker volume rm "$vol" >/dev/null 2>&1 || true
 }
 
+# An operator's own chain: root.crt, server.crt and server.key from a CA whose
+# private key is not on the member. The image cannot sign under that CA, so it
+# leaves the chain alone while it works and takes over once it does not.
+t_ha_ssl_operator_chain_without_ca_key_is_kept() {
+  local t="${FUNCNAME[0]}"
+  local scope=t-hasslown-${PG_VERSION}
+  local n="${scope}-pg-1" vol="${scope}-pg-1-vol"
+  local proxy_name="hopper.proxy.rlwy.net"
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  new_volume "$vol"
+  local boot=(run_patroni_node "$scope" "$etcd_hosts" "$n" --network-alias "$proxy_name" -e "RAILWAY_TCP_PROXY_DOMAIN=$proxy_name")
+  local in_volume=(docker run --rm --label "$HA_LABEL" -u root -v "$vol:/var/lib/postgresql/data" --entrypoint bash "$IMAGE" -c)
+
+  "${boot[@]}"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not become leader"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  docker rm -f "$n" >/dev/null 2>&1 || true
+  # Three files copied over the image's own; its root.key is still there.
+  # A second server certificate from the same CA, 20 days from its end, waits
+  # outside the certs directory.
+  "${in_volume[@]}" '
+    set -e; cd '"$HA_SSL_CERTS_DIR"'; d=$(mktemp -d)
+    openssl req -new -x509 -days 3650 -nodes -newkey rsa:2048 -keyout $d/ca.key -out root.crt -subj "/O=Corp/CN=Corp Root CA" 2>/dev/null
+    openssl req -new -nodes -newkey rsa:2048 -keyout server.key -out $d/server.csr -subj "/O=Corp/CN=db.corp.example" 2>/dev/null
+    printf "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:'"$proxy_name"'\n" > $d/ext
+    openssl x509 -req -in $d/server.csr -CA root.crt -CAkey $d/ca.key -CAcreateserial -days 365 -extfile $d/ext -out server.crt 2>/dev/null
+    openssl x509 -req -in $d/server.csr -CA root.crt -CAkey $d/ca.key -CAcreateserial -days 20 -extfile $d/ext -out ../own-ca-short.crt 2>/dev/null
+    chown postgres:postgres root.crt server.crt server.key; chmod 600 server.key; rm -rf $d root.srl' \
+    || { ko "$t" "could not write the operator's certificates"; teardown_scope "$scope"; return; }
+  local ca fp sums out leftover
+  ca=$("${in_volume[@]}" "cat $HA_SSL_CERTS_DIR/root.crt")
+  fp=$("${in_volume[@]}" "openssl x509 -noout -fingerprint -sha256 -in $HA_SSL_CERTS_DIR/root.crt | cut -d= -f2")
+  sums=$("${in_volume[@]}" "cd $HA_SSL_CERTS_DIR && sha256sum root.crt server.crt server.key")
+
+  for leftover in "the image's root.key still beside it" "no root.key"; do
+    [ "$leftover" = "no root.key" ] && "${in_volume[@]}" "rm -f $HA_SSL_CERTS_DIR/root.key"
+    "${boot[@]}"
+    if ! wait_for_node_leader "$n" 240; then
+      ko "$t" "member did not boot on the operator's certificates ($leftover)"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+    fi
+    if ! assert_eq "$(docker exec "$n" bash -c "cd $HA_SSL_CERTS_DIR && sha256sum root.crt server.crt server.key")" "$sums" "the operator's three files must be untouched ($leftover)"; then
+      ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+    fi
+    out=$(ha_ssl_verify_full "$proxy_name" "$ca")
+    if ! assert_eq "$out" "t" "verify-full with the operator's CA ($leftover)"; then
+      ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+    fi
+    docker rm -f "$n" >/dev/null 2>&1 || true
+  done
+
+  # 20 days from its end the image takes over, as it does for its own.
+  "${in_volume[@]}" "cd $HA_SSL_CERTS_DIR && cp ../own-ca-short.crt server.crt && chown postgres:postgres server.crt" \
+    || { ko "$t" "could not install the expiring certificate"; teardown_scope "$scope"; return; }
+  "${boot[@]}"
+  if ! wait_for_node_leader "$n" 240; then
+    ko "$t" "member did not boot on the expiring certificate"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  if [ "$(ha_ssl_ca_fingerprint "$n")" = "$fp" ]; then
+    ko "$t" "a chain 20 days from its end was not replaced"; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+  out=$(ha_ssl_verify_full "$proxy_name" "$(ha_ssl_ca_pem "$n")")
+  if ! assert_eq "$out" "t" "verify-full with the image's new CA"; then
+    ko "$t" ""; fail_dump "$t" "$n"; teardown_scope "$scope"; return
+  fi
+
+  ok "$t"
+  teardown_scope "$scope"
+  docker volume rm "$vol" >/dev/null 2>&1 || true
+}
+
 # ha_ssl_group <container> [s_client args...]: the key exchange a client gets
 # from the member, dialed from inside its own container (its openssl is the
 # one that knows the hybrid group). Prints the group, or "refused". A refused
@@ -9426,6 +9497,7 @@ t_ha_ssl_hybrid_key_exchange() {
 
 ALL_TESTS=(
   t_ha_ssl_member_certificate_names_and_keeps_ca
+  t_ha_ssl_operator_chain_without_ca_key_is_kept
   t_ha_ssl_hybrid_key_exchange
   t_ha_half_stanza_preserves_path_across_failover
   t_standalone_half_stanza_takes_new_full
