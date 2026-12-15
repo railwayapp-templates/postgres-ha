@@ -646,7 +646,7 @@ async fn main() -> Result<()> {
             volume_root(),
         ));
 
-        // The read-only credential (READ_ONLY_PASSWORD) follows the service's
+        // The read-only credential (READONLY_POSTGRES_PASSWORD) follows the service's
         // variables once the server accepts writes. In-process, as above.
         tokio::spawn(read_only_credential::reconcile_after_boot());
 

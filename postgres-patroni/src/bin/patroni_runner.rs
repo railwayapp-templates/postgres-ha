@@ -1516,7 +1516,7 @@ fn spawn_collation_refresh() {
     });
 }
 
-/// The read-only credential follows this member's READ_ONLY_* variables when
+/// The read-only credential follows this member's READONLY_POSTGRES_* variables when
 /// it boots as the primary; a member promoted later applies its own from
 /// on_role_change. Same gating as spawn_collation_refresh.
 fn spawn_read_only_credential() {
@@ -2227,7 +2227,7 @@ async fn async_main() -> Result<()> {
     // the same on_role_change frequency-gap coverage on promotion.
     spawn_extension_reconcile();
 
-    // The read-only credential (READ_ONLY_PASSWORD), on the same trigger.
+    // The read-only credential (READONLY_POSTGRES_PASSWORD), on the same trigger.
     spawn_read_only_credential();
 
     // Spawn the leader-only backup watcher. Mirrors postgres-ssl

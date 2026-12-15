@@ -1,15 +1,19 @@
 //! The read-only credential: a second login role that can read every table,
 //! view and sequence of every database and is given no way to change them.
 //! The platform hands it out next to the main credential
-//! (`READ_ONLY_DATABASE_URL`), for a dashboard, a report job or an agent that
+//! (`READONLY_DATABASE_URL`), for a dashboard, a report job or an agent that
 //! only has to look. The standalone Postgres image does the same in
 //! `wrapper.sh` (`fork_read_only_credential`); the rules here are its rules.
 //!
 //! The service's variables are the source of truth and the role follows them:
 //!
-//! - `READ_ONLY_PASSWORD` set: the role exists, can log in, has this password;
-//! - `READ_ONLY_PASSWORD` unset: a role this image created can no longer log in;
-//! - `READ_ONLY_USER` names it (`railway_readonly` when unset).
+//! - `READONLY_POSTGRES_PASSWORD` set: the role exists, can log in, has this password;
+//! - `READONLY_POSTGRES_PASSWORD` unset: a role this image created can no longer log in;
+//! - `READONLY_POSTGRES_USER` names it (`railway_readonly` when unset).
+//!
+//! The names these two had first, `READ_ONLY_USER` and `READ_ONLY_PASSWORD`,
+//! are read where the new one is unset or empty, so a database set up under
+//! them keeps its role.
 //!
 //! A cluster member applies its own variables when it is the primary: at
 //! boot, and on promotion (`on-role-change`). Replicas receive the role
@@ -74,9 +78,18 @@ pub struct Wanted {
 
 impl Wanted {
     pub fn from_env() -> Self {
+        Self::from_variables(|name| std::env::var(name).ok())
+    }
+
+    fn from_variables(get: impl Fn(&str) -> Option<String>) -> Self {
+        let first_set = |names: [&str; 2]| {
+            names
+                .into_iter()
+                .find_map(|name| get(name).filter(|value| !value.is_empty()))
+        };
         Self::from_values(
-            std::env::var("READ_ONLY_USER").ok(),
-            std::env::var("READ_ONLY_PASSWORD").ok(),
+            first_set(["READONLY_POSTGRES_USER", "READ_ONLY_USER"]),
+            first_set(["READONLY_POSTGRES_PASSWORD", "READ_ONLY_PASSWORD"]),
         )
     }
 
@@ -176,7 +189,7 @@ pub async fn reconcile(
     };
     let asked = !wanted.password.is_empty();
 
-    // A role this image created under another name (READ_ONLY_USER changed),
+    // A role this image created under another name (READONLY_POSTGRES_USER changed),
     // or every one of them when the password is gone, stops being a way in.
     for row in tx
         .query(
@@ -286,8 +299,8 @@ fn report(wanted: &Wanted, pass: &Pass) {
     }
     match pass.outcome {
         Outcome::Off => {}
-        Outcome::Ready => info!("read-only: role \"{role}\" is ready (reads every database, password from READ_ONLY_PASSWORD)"),
-        Outcome::Foreign => warn!("read-only: a role named \"{role}\" already exists and this image did not create it; it is left as it is and the read-only credential is not set up. Set READ_ONLY_USER to another name"),
+        Outcome::Ready => info!("read-only: role \"{role}\" is ready (reads every database, password from READONLY_POSTGRES_PASSWORD)"),
+        Outcome::Foreign => warn!("read-only: a role named \"{role}\" already exists and this image did not create it; it is left as it is and the read-only credential is not set up. Set READONLY_POSTGRES_USER to another name"),
         Outcome::Md5 => warn!("read-only: a role that can log in still has an MD5 password, which a reader of the catalogs could use to log in as that role; the read-only credential is not set up. Set those passwords again (the server stores them as SCRAM) and redeploy"),
         Outcome::Unsupported => warn!("read-only: the read-only credential needs PostgreSQL 14 or newer; it is not set up"),
     }
@@ -360,7 +373,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_role_is_named_by_read_only_user_or_the_default() {
+    fn the_role_is_named_by_the_user_variable_or_the_default() {
         let wanted = Wanted::from_values(None, Some("p".into()));
         assert_eq!(wanted.role, "railway_readonly");
         assert_eq!(wanted.password, "p");
@@ -372,6 +385,41 @@ mod tests {
             Wanted::from_values(Some("reporting".into()), None).role,
             "reporting"
         );
+    }
+
+    #[test]
+    fn the_earlier_variable_names_are_read_where_the_new_one_is_unset_or_empty() {
+        let variables = |set: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                set.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+        let earlier = Wanted::from_variables(variables(&[
+            ("READ_ONLY_USER", "reporting"),
+            ("READ_ONLY_PASSWORD", "earlier"),
+        ]));
+        assert_eq!(earlier.role, "reporting");
+        assert_eq!(earlier.password, "earlier");
+
+        let both = Wanted::from_variables(variables(&[
+            ("READ_ONLY_USER", "reporting"),
+            ("READ_ONLY_PASSWORD", "earlier"),
+            ("READONLY_POSTGRES_USER", "reader"),
+            ("READONLY_POSTGRES_PASSWORD", "new"),
+        ]));
+        assert_eq!(both.role, "reader");
+        assert_eq!(both.password, "new");
+
+        let empty_new = Wanted::from_variables(variables(&[
+            ("READ_ONLY_PASSWORD", "earlier"),
+            ("READONLY_POSTGRES_PASSWORD", ""),
+        ]));
+        assert_eq!(empty_new.role, "railway_readonly");
+        assert_eq!(empty_new.password, "earlier");
+
+        assert_eq!(Wanted::from_variables(variables(&[])).password, "");
     }
 
     #[test]
