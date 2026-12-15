@@ -922,6 +922,51 @@ This template supports PostgreSQL 14, 15, 16, 17, and 18. To upgrade:
 
 5. Delete old cluster after verification
 
+## Read-only credential (opt-in)
+
+Set `READ_ONLY_PASSWORD` on every Postgres node and the cluster keeps a
+second login role beside the main one: it reads every table, view and
+sequence of every database and is given no way to change them. It is meant
+for whatever only has to look: a dashboard, a report job, an agent.
+
+| Variable | Meaning |
+|---|---|
+| `READ_ONLY_PASSWORD` | The role's password. Set: the role exists and can log in. Unset or empty: a role this image created can no longer log in. |
+| `READ_ONLY_USER` | The role's name. Default `railway_readonly`. |
+
+The variables are the source of truth. A node applies its own when it is the
+primary: at boot, and on promotion. Replicas create nothing; they receive the
+role through WAL, and it reads on them too. So adding the variable to every
+node and redeploying sets the role up on a cluster with years of data, and a
+new password is a variable change and a redeploy. Give every node the same
+values: while a rolling redeploy leaves them different, the node that became
+primary last decides, and the last node to redeploy leaves a primary that
+carries the new ones. A standalone server on this image applies them on every
+boot.
+
+```
+postgresql://railway_readonly:<READ_ONLY_PASSWORD>@<host>:5432/<database>
+```
+
+How it is read-only, and the cases where the role is not set up (each is
+logged with the `read-only:` prefix), are the standalone Postgres image's:
+
+- The role is a member of `pg_read_all_data` and holds nothing else, and its
+  sessions start with `default_transaction_read_only` on. A session can turn
+  that setting off, so the privileges are the guard: the role can still do
+  what `PUBLIC` can, which on a cluster first created before PostgreSQL 15
+  includes creating tables of its own in schema `public`.
+- `pg_read_all_data` covers `pg_authid`, so the role sees every role's
+  password verifier. A SCRAM verifier cannot be used to log in; an MD5 one
+  can, where `pg_hba.conf` accepts `md5`. The MD5 password of a role whose
+  password the node was given (the superuser, the replication user and the
+  application user) is stored again as SCRAM, the same password. **While any
+  other role that can log in still has an MD5 password the credential is not
+  set up**: set that role's password again and redeploy.
+- A role named `READ_ONLY_USER` that this image did not create is left
+  exactly as it is; pick another name with `READ_ONLY_USER`.
+- PostgreSQL 13 has no `pg_read_all_data`.
+
 ## Collation library changes
 
 An index on a text column is ordered by the collation library (glibc, ICU)

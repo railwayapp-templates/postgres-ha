@@ -1722,6 +1722,221 @@ t_collation_drift_failed_reindex_keeps_stamps_stale() {
   docker volume rm "$vol" >/dev/null
 }
 
+# ----- read-only credential --------------------------------------------------
+
+# psql as <role> with <password> over the container's own network address,
+# the route that asks for a password (the socket and loopback are trust).
+# Prints psql's stdout and stderr; the exit status is psql's.
+ro_psql() {
+  local container="$1" role="$2" password="$3"; shift 3
+  docker exec -e PGHOSTADDR= -e PGHOST= -e PGCONNECT_TIMEOUT=5 \
+    -e "PGPASSWORD=$password" -e "PGUSER=$role" "$container" \
+    sh -c 'psql -h "$(hostname -i | cut -d" " -f1)" -v ON_ERROR_STOP=1 -At "$@" 2>&1' psql "$@"
+}
+
+ro_login() { [ "$(ro_psql "$1" "$2" "$3" -d postgres -c "SELECT 1" 2>/dev/null)" = "1" ]; }
+
+# wait_for_ro_login <container> <role> <password>: the role is set up by a
+# task that starts a moment after postgres accepts writes.
+wait_for_ro_login() {
+  local deadline=$(($(date +%s) + 60))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    ro_login "$1" "$2" "$3" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# ro_boot <name> <vol> [docker run args...]: (re)create the server on <vol>.
+ro_boot() {
+  local name="$1" vol="$2"; shift 2
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  spawn "$name" "$vol" -e POSTGRES_PASSWORD=test -v "$vol:/var/lib/postgresql/data" "$@"
+  wait_for_pg "$name"
+}
+
+# The role follows the variables on every start. A fresh volume started with
+# READ_ONLY_PASSWORD has it from the first boot: it reads what the superuser
+# wrote (in a database created afterwards too) and is refused every write,
+# also after the session turns default_transaction_read_only off. Then a new
+# password on a redeploy, another name when READ_ONLY_USER changes, and no
+# way in once READ_ONLY_PASSWORD is gone. The password never reaches the
+# server log, with log_statement at its most verbose.
+t_read_only_credential_follows_the_variables() {
+  local t=t_read_only_credential_follows_the_variables
+  if [ "$PG_VERSION" -lt 14 ]; then
+    ok "$t"; note "skipped: pg_read_all_data ships from Postgres 14"; return
+  fi
+  local name=t-ro-follow-${PG_VERSION}
+  local vol=${name}-vol
+  new_volume "$vol"
+  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-first-secret || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  wait_for_ro_login "$name" railway_readonly ro-first-secret \
+    || { ko "$t" "railway_readonly was not accepted with READ_ONLY_PASSWORD"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 -q \
+    -c "CREATE TABLE notes (id int primary key, body text)" \
+    -c "INSERT INTO notes VALUES (1, 'kept')" \
+    -c "ALTER SYSTEM SET log_statement = 'all'" \
+    -c "CREATE DATABASE later" >/dev/null \
+    || { ko "$t" "superuser setup failed"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -d later -v ON_ERROR_STOP=1 -q \
+    -c "CREATE SCHEMA app" -c "CREATE TABLE app.items (id int)" -c "INSERT INTO app.items VALUES (7)" >/dev/null \
+    || { ko "$t" "superuser setup in the second database failed"; fail_dump "$t" "$name"; return; }
+
+  local out
+  out=$(ro_psql "$name" railway_readonly ro-first-secret -d postgres -c "SELECT body FROM notes")
+  assert_eq "$out" "kept" "reads a table the superuser created after the role" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ro_psql "$name" railway_readonly ro-first-secret -d later -c "SELECT id FROM app.items")
+  assert_eq "$out" "7" "reads a schema of a database created after the role" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ro_psql "$name" railway_readonly ro-first-secret -d postgres -c "INSERT INTO notes VALUES (2, 'x')")
+  assert_contains "$out" "read-only transaction" "an INSERT is refused" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ro_psql "$name" railway_readonly ro-first-secret -d postgres -c "SET default_transaction_read_only = off" -c "INSERT INTO notes VALUES (2, 'x')")
+  assert_contains "$out" "permission denied" "an INSERT is refused with the session setting turned off" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ro_psql "$name" railway_readonly ro-first-secret -d postgres -c "SET default_transaction_read_only = off" -c "DROP TABLE notes")
+  assert_contains "$out" "must be owner" "a DROP is refused with the session setting turned off" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname = 'railway_readonly'")
+  assert_eq "$out" "f|f|f|f|f" "the role holds no attribute beyond LOGIN" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # A new password on a redeploy of the volume.
+  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-second-secret || { ko "$t" "postgres did not start with the new password"; fail_dump "$t" "$name"; return; }
+  wait_for_ro_login "$name" railway_readonly ro-second-secret \
+    || { ko "$t" "the new READ_ONLY_PASSWORD was not accepted"; fail_dump "$t" "$name"; return; }
+  if ro_login "$name" railway_readonly ro-first-secret; then
+    ko "$t" "the previous READ_ONLY_PASSWORD is still accepted"; fail_dump "$t" "$name"; return
+  fi
+  if docker logs "$name" 2>&1 | grep -F "ro-second-secret" >/dev/null; then
+    ko "$t" "READ_ONLY_PASSWORD reached the server log"; return
+  fi
+
+  # Another name: the new role works, the old one is no longer a way in.
+  ro_boot "$name" "$vol" -e READ_ONLY_USER=reporting -e READ_ONLY_PASSWORD=ro-second-secret || { ko "$t" "postgres did not start with READ_ONLY_USER"; fail_dump "$t" "$name"; return; }
+  wait_for_ro_login "$name" reporting ro-second-secret \
+    || { ko "$t" "the role named by READ_ONLY_USER was not accepted"; fail_dump "$t" "$name"; return; }
+  if ro_login "$name" railway_readonly ro-second-secret; then
+    ko "$t" "the role under the previous name is still accepted"; fail_dump "$t" "$name"; return
+  fi
+
+  # Variables removed: no role this image created logs in any more.
+  ro_boot "$name" "$vol" || { ko "$t" "postgres did not start without the variables"; fail_dump "$t" "$name"; return; }
+  local deadline=$(($(date +%s) + 60)) logins=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    logins=$(docker exec "$name" psql -U postgres -At -c "SELECT count(*) FROM pg_roles WHERE rolcanlogin AND rolname IN ('railway_readonly', 'reporting')" 2>/dev/null)
+    [ "$logins" = "0" ] && break
+    sleep 1
+  done
+  assert_eq "$logins" "0" "neither role can log in once READ_ONLY_PASSWORD is gone" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT body FROM notes")
+  assert_eq "$out" "kept" "the data is untouched" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
+# A role of the same name that this image did not create belongs to the
+# database's owner: its password and what it can write stay as they were, the
+# log says why nothing was set up, and READ_ONLY_USER is the way out.
+t_read_only_credential_leaves_a_foreign_role() {
+  local t=t_read_only_credential_leaves_a_foreign_role
+  if [ "$PG_VERSION" -lt 14 ]; then
+    ok "$t"; note "skipped: pg_read_all_data ships from Postgres 14"; return
+  fi
+  local name=t-ro-foreign-${PG_VERSION}
+  local vol=${name}-vol
+  new_volume "$vol"
+  ro_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 -q \
+    -c "CREATE ROLE railway_readonly LOGIN PASSWORD 'their-own'" \
+    -c "CREATE TABLE jobs (id int)" \
+    -c "GRANT INSERT, SELECT ON jobs TO railway_readonly" >/dev/null \
+    || { ko "$t" "superuser setup failed"; fail_dump "$t" "$name"; return; }
+
+  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start with READ_ONLY_PASSWORD"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "this image did not create it" 60 \
+    || { ko "$t" "the log does not say the existing role was left alone"; fail_dump "$t" "$name"; return; }
+  ro_login "$name" railway_readonly their-own \
+    || { ko "$t" "the existing role lost its own password"; fail_dump "$t" "$name"; return; }
+  if ro_login "$name" railway_readonly ro-one; then
+    ko "$t" "the existing role was given READ_ONLY_PASSWORD"; fail_dump "$t" "$name"; return
+  fi
+  local out
+  out=$(ro_psql "$name" railway_readonly their-own -d postgres -c "INSERT INTO jobs VALUES (1) RETURNING id")
+  assert_contains "$out" "1" "the existing role still writes where it was granted" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ro_boot "$name" "$vol" -e READ_ONLY_USER=reader -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start with READ_ONLY_USER"; fail_dump "$t" "$name"; return; }
+  wait_for_ro_login "$name" reader ro-one \
+    || { ko "$t" "the role named by READ_ONLY_USER was not accepted"; fail_dump "$t" "$name"; return; }
+  ro_login "$name" railway_readonly their-own \
+    || { ko "$t" "the existing role lost its password when another name was used"; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
+# pg_read_all_data reads pg_authid, and an MD5 verifier is enough to log in
+# as its role where pg_hba.conf accepts md5. The superuser's own MD5 password
+# is the one this image can settle: it was given that password, so it stores
+# the same one again as SCRAM. While any other role that can log in has an
+# MD5 password the credential is not set up and the log says what to do; a
+# superuser password this service was not given is left exactly as it is.
+t_read_only_credential_md5_passwords() {
+  local t=t_read_only_credential_md5_passwords
+  if [ "$PG_VERSION" -lt 14 ]; then
+    ok "$t"; note "skipped: pg_read_all_data ships from Postgres 14"; return
+  fi
+  local name=t-ro-md5-${PG_VERSION}
+  local vol=${name}-vol
+  new_volume "$vol"
+  ro_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 -q \
+    -c "SET password_encryption = 'md5'" \
+    -c "ALTER ROLE postgres PASSWORD 'test'" \
+    -c "CREATE ROLE legacy LOGIN PASSWORD 'legacy-pass'" >/dev/null 2>&1 \
+    || { ko "$t" "could not store MD5 passwords"; fail_dump "$t" "$name"; return; }
+
+  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start with READ_ONLY_PASSWORD"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "still has an MD5 password" 60 \
+    || { ko "$t" "the log does not say why the credential was not set up"; fail_dump "$t" "$name"; return; }
+  local out
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT count(*) FROM pg_roles WHERE rolname = 'railway_readonly'")
+  assert_eq "$out" "0" "no read-only role while another role has an MD5 password" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT left(rolpassword, 13) FROM pg_authid WHERE rolname = 'postgres'")
+  assert_eq "$out" "SCRAM-SHA-256" "the superuser password is stored as SCRAM" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  ro_login "$name" postgres test \
+    || { ko "$t" "the superuser's password is no longer accepted"; fail_dump "$t" "$name"; return; }
+
+  # The other role's password set again: the next start sets the credential up.
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 -q \
+    -c "SET password_encryption = 'scram-sha-256'" \
+    -c "ALTER ROLE legacy PASSWORD 'legacy-pass'" >/dev/null \
+    || { ko "$t" "could not store the password as SCRAM"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start after the password change"; fail_dump "$t" "$name"; return; }
+  wait_for_ro_login "$name" railway_readonly ro-one \
+    || { ko "$t" "the credential was not set up once every password was SCRAM"; fail_dump "$t" "$name"; return; }
+
+  # A superuser password this service was not given: nothing to store again,
+  # and the role stops being a way in.
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 -q \
+    -c "SET password_encryption = 'md5'" \
+    -c "ALTER ROLE postgres PASSWORD 'set-by-hand'" >/dev/null 2>&1 \
+    || { ko "$t" "could not store another superuser password as MD5"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start with a superuser password set by hand"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "still has an MD5 password" 60 \
+    || { ko "$t" "the log does not say why the credential was not set up"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT rolpassword = 'md5' || md5('set-by-hand' || rolname) FROM pg_authid WHERE rolname = 'postgres'")
+  assert_eq "$out" "t" "a superuser password set by hand is left as it is" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'railway_readonly'")
+  assert_eq "$out" "f" "the read-only role cannot log in while an MD5 password exists" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  if docker logs "$name" 2>&1 | grep -F "ro-one" >/dev/null; then
+    ko "$t" "READ_ONLY_PASSWORD reached the server log"; return
+  fi
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 t_invalid_bucket_skips_archive() {
   # Sets WAL_ARCHIVE_BUCKET to junk shapes the upstream resolver might leak
   # (unresolved Railway template ref + bucket-id UUID). The image guard must
@@ -6972,6 +7187,9 @@ ALL_TESTS=(
   t_collation_refresh_no_permission_error
   t_collation_drift_reindexes_before_refresh
   t_collation_drift_failed_reindex_keeps_stamps_stale
+  t_read_only_credential_follows_the_variables
+  t_read_only_credential_leaves_a_foreign_role
+  t_read_only_credential_md5_passwords
   t_invalid_bucket_skips_archive
   t_archiving_boot
   t_archiving_boot_survives_pghostaddr
