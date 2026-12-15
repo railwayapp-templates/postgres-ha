@@ -924,15 +924,18 @@ This template supports PostgreSQL 14, 15, 16, 17, and 18. To upgrade:
 
 ## Read-only credential (opt-in)
 
-Set `READ_ONLY_PASSWORD` on every Postgres node and the cluster keeps a
+Set `READONLY_POSTGRES_PASSWORD` on every Postgres node and the cluster keeps a
 second login role beside the main one: it reads every table, view and
 sequence of every database and is given no way to change them. It is meant
 for whatever only has to look: a dashboard, a report job, an agent.
 
 | Variable | Meaning |
 |---|---|
-| `READ_ONLY_PASSWORD` | The role's password. Set: the role exists and can log in. Unset or empty: a role this image created can no longer log in. |
-| `READ_ONLY_USER` | The role's name. Default `railway_readonly`. |
+| `READONLY_POSTGRES_PASSWORD` | The role's password. Set: the role exists and can log in. Unset or empty: a role this image created can no longer log in. |
+| `READONLY_POSTGRES_USER` | The role's name. Default `railway_readonly`. |
+
+The names these two had first, `READ_ONLY_PASSWORD` and `READ_ONLY_USER`, are
+read where the new one is unset or empty.
 
 The variables are the source of truth. A node applies its own when it is the
 primary: at boot, and on promotion. Replicas create nothing; they receive the
@@ -945,7 +948,7 @@ carries the new ones. A standalone server on this image applies them on every
 boot.
 
 ```
-postgresql://railway_readonly:<READ_ONLY_PASSWORD>@<host>:5432/<database>
+postgresql://railway_readonly:<READONLY_POSTGRES_PASSWORD>@<host>:5432/<database>
 ```
 
 How it is read-only, and the cases where the role is not set up (each is
@@ -963,8 +966,8 @@ logged with the `read-only:` prefix), are the standalone Postgres image's:
   application user) is stored again as SCRAM, the same password. **While any
   other role that can log in still has an MD5 password the credential is not
   set up**: set that role's password again and redeploy.
-- A role named `READ_ONLY_USER` that this image did not create is left
-  exactly as it is; pick another name with `READ_ONLY_USER`.
+- A role named `READONLY_POSTGRES_USER` that this image did not create is left
+  exactly as it is; pick another name with `READONLY_POSTGRES_USER`.
 - PostgreSQL 13 has no `pg_read_all_data`.
 
 ## Collation library changes

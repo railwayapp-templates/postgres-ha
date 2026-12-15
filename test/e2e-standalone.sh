@@ -1756,11 +1756,11 @@ ro_boot() {
 }
 
 # The role follows the variables on every start. A fresh volume started with
-# READ_ONLY_PASSWORD has it from the first boot: it reads what the superuser
+# READONLY_POSTGRES_PASSWORD has it from the first boot: it reads what the superuser
 # wrote (in a database created afterwards too) and is refused every write,
 # also after the session turns default_transaction_read_only off. Then a new
-# password on a redeploy, another name when READ_ONLY_USER changes, and no
-# way in once READ_ONLY_PASSWORD is gone. The password never reaches the
+# password on a redeploy, another name when READONLY_POSTGRES_USER changes, and no
+# way in once READONLY_POSTGRES_PASSWORD is gone. The password never reaches the
 # server log, with log_statement at its most verbose.
 t_read_only_credential_follows_the_variables() {
   local t=t_read_only_credential_follows_the_variables
@@ -1770,9 +1770,9 @@ t_read_only_credential_follows_the_variables() {
   local name=t-ro-follow-${PG_VERSION}
   local vol=${name}-vol
   new_volume "$vol"
-  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-first-secret || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READONLY_POSTGRES_PASSWORD=ro-first-secret || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
   wait_for_ro_login "$name" railway_readonly ro-first-secret \
-    || { ko "$t" "railway_readonly was not accepted with READ_ONLY_PASSWORD"; fail_dump "$t" "$name"; return; }
+    || { ko "$t" "railway_readonly was not accepted with READONLY_POSTGRES_PASSWORD"; fail_dump "$t" "$name"; return; }
   docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 -q \
     -c "CREATE TABLE notes (id int primary key, body text)" \
     -c "INSERT INTO notes VALUES (1, 'kept')" \
@@ -1798,20 +1798,20 @@ t_read_only_credential_follows_the_variables() {
   assert_eq "$out" "f|f|f|f|f" "the role holds no attribute beyond LOGIN" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
 
   # A new password on a redeploy of the volume.
-  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-second-secret || { ko "$t" "postgres did not start with the new password"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READONLY_POSTGRES_PASSWORD=ro-second-secret || { ko "$t" "postgres did not start with the new password"; fail_dump "$t" "$name"; return; }
   wait_for_ro_login "$name" railway_readonly ro-second-secret \
-    || { ko "$t" "the new READ_ONLY_PASSWORD was not accepted"; fail_dump "$t" "$name"; return; }
+    || { ko "$t" "the new READONLY_POSTGRES_PASSWORD was not accepted"; fail_dump "$t" "$name"; return; }
   if ro_login "$name" railway_readonly ro-first-secret; then
-    ko "$t" "the previous READ_ONLY_PASSWORD is still accepted"; fail_dump "$t" "$name"; return
+    ko "$t" "the previous READONLY_POSTGRES_PASSWORD is still accepted"; fail_dump "$t" "$name"; return
   fi
   if docker logs "$name" 2>&1 | grep -F "ro-second-secret" >/dev/null; then
-    ko "$t" "READ_ONLY_PASSWORD reached the server log"; return
+    ko "$t" "READONLY_POSTGRES_PASSWORD reached the server log"; return
   fi
 
   # Another name: the new role works, the old one is no longer a way in.
-  ro_boot "$name" "$vol" -e READ_ONLY_USER=reporting -e READ_ONLY_PASSWORD=ro-second-secret || { ko "$t" "postgres did not start with READ_ONLY_USER"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READONLY_POSTGRES_USER=reporting -e READONLY_POSTGRES_PASSWORD=ro-second-secret || { ko "$t" "postgres did not start with READONLY_POSTGRES_USER"; fail_dump "$t" "$name"; return; }
   wait_for_ro_login "$name" reporting ro-second-secret \
-    || { ko "$t" "the role named by READ_ONLY_USER was not accepted"; fail_dump "$t" "$name"; return; }
+    || { ko "$t" "the role named by READONLY_POSTGRES_USER was not accepted"; fail_dump "$t" "$name"; return; }
   if ro_login "$name" railway_readonly ro-second-secret; then
     ko "$t" "the role under the previous name is still accepted"; fail_dump "$t" "$name"; return
   fi
@@ -1824,7 +1824,7 @@ t_read_only_credential_follows_the_variables() {
     [ "$logins" = "0" ] && break
     sleep 1
   done
-  assert_eq "$logins" "0" "neither role can log in once READ_ONLY_PASSWORD is gone" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  assert_eq "$logins" "0" "neither role can log in once READONLY_POSTGRES_PASSWORD is gone" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
   out=$(docker exec "$name" psql -U postgres -At -c "SELECT body FROM notes")
   assert_eq "$out" "kept" "the data is untouched" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
 
@@ -1833,9 +1833,38 @@ t_read_only_credential_follows_the_variables() {
   docker volume rm "$vol" >/dev/null
 }
 
+# The two variables were first named READ_ONLY_PASSWORD and READ_ONLY_USER. A
+# database set up under those names keeps its role on this image, and where
+# both names are set the new one decides.
+t_read_only_credential_reads_the_earlier_variable_names() {
+  local t=t_read_only_credential_reads_the_earlier_variable_names
+  if [ "$PG_VERSION" -lt 14 ]; then
+    ok "$t"; note "skipped: pg_read_all_data ships from Postgres 14"; return
+  fi
+  local name=t-ro-earlier-${PG_VERSION}
+  local vol=${name}-vol
+  new_volume "$vol"
+  ro_boot "$name" "$vol" -e READ_ONLY_USER=reporting -e READ_ONLY_PASSWORD=ro-earlier || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  wait_for_ro_login "$name" reporting ro-earlier \
+    || { ko "$t" "the role was not accepted under the earlier variable names"; fail_dump "$t" "$name"; return; }
+
+  # Both names on the next redeploy: the new ones decide.
+  ro_boot "$name" "$vol" -e READ_ONLY_USER=reporting -e READ_ONLY_PASSWORD=ro-earlier \
+    -e READONLY_POSTGRES_USER=railway_readonly -e READONLY_POSTGRES_PASSWORD=ro-new || { ko "$t" "postgres did not start with both names"; fail_dump "$t" "$name"; return; }
+  wait_for_ro_login "$name" railway_readonly ro-new \
+    || { ko "$t" "the role named by READONLY_POSTGRES_USER was not accepted"; fail_dump "$t" "$name"; return; }
+  if ro_login "$name" reporting ro-earlier; then
+    ko "$t" "the role under the earlier names is still accepted"; fail_dump "$t" "$name"; return
+  fi
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 # A role of the same name that this image did not create belongs to the
 # database's owner: its password and what it can write stay as they were, the
-# log says why nothing was set up, and READ_ONLY_USER is the way out.
+# log says why nothing was set up, and READONLY_POSTGRES_USER is the way out.
 t_read_only_credential_leaves_a_foreign_role() {
   local t=t_read_only_credential_leaves_a_foreign_role
   if [ "$PG_VERSION" -lt 14 ]; then
@@ -1851,21 +1880,21 @@ t_read_only_credential_leaves_a_foreign_role() {
     -c "GRANT INSERT, SELECT ON jobs TO railway_readonly" >/dev/null \
     || { ko "$t" "superuser setup failed"; fail_dump "$t" "$name"; return; }
 
-  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start with READ_ONLY_PASSWORD"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READONLY_POSTGRES_PASSWORD=ro-one || { ko "$t" "postgres did not start with READONLY_POSTGRES_PASSWORD"; fail_dump "$t" "$name"; return; }
   wait_for_log_line "$name" "this image did not create it" 60 \
     || { ko "$t" "the log does not say the existing role was left alone"; fail_dump "$t" "$name"; return; }
   ro_login "$name" railway_readonly their-own \
     || { ko "$t" "the existing role lost its own password"; fail_dump "$t" "$name"; return; }
   if ro_login "$name" railway_readonly ro-one; then
-    ko "$t" "the existing role was given READ_ONLY_PASSWORD"; fail_dump "$t" "$name"; return
+    ko "$t" "the existing role was given READONLY_POSTGRES_PASSWORD"; fail_dump "$t" "$name"; return
   fi
   local out
   out=$(ro_psql "$name" railway_readonly their-own -d postgres -c "INSERT INTO jobs VALUES (1) RETURNING id")
   assert_contains "$out" "1" "the existing role still writes where it was granted" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
 
-  ro_boot "$name" "$vol" -e READ_ONLY_USER=reader -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start with READ_ONLY_USER"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READONLY_POSTGRES_USER=reader -e READONLY_POSTGRES_PASSWORD=ro-one || { ko "$t" "postgres did not start with READONLY_POSTGRES_USER"; fail_dump "$t" "$name"; return; }
   wait_for_ro_login "$name" reader ro-one \
-    || { ko "$t" "the role named by READ_ONLY_USER was not accepted"; fail_dump "$t" "$name"; return; }
+    || { ko "$t" "the role named by READONLY_POSTGRES_USER was not accepted"; fail_dump "$t" "$name"; return; }
   ro_login "$name" railway_readonly their-own \
     || { ko "$t" "the existing role lost its password when another name was used"; fail_dump "$t" "$name"; return; }
 
@@ -1895,7 +1924,7 @@ t_read_only_credential_md5_passwords() {
     -c "CREATE ROLE legacy LOGIN PASSWORD 'legacy-pass'" >/dev/null 2>&1 \
     || { ko "$t" "could not store MD5 passwords"; fail_dump "$t" "$name"; return; }
 
-  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start with READ_ONLY_PASSWORD"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READONLY_POSTGRES_PASSWORD=ro-one || { ko "$t" "postgres did not start with READONLY_POSTGRES_PASSWORD"; fail_dump "$t" "$name"; return; }
   wait_for_log_line "$name" "still has an MD5 password" 60 \
     || { ko "$t" "the log does not say why the credential was not set up"; fail_dump "$t" "$name"; return; }
   local out
@@ -1911,7 +1940,7 @@ t_read_only_credential_md5_passwords() {
     -c "SET password_encryption = 'scram-sha-256'" \
     -c "ALTER ROLE legacy PASSWORD 'legacy-pass'" >/dev/null \
     || { ko "$t" "could not store the password as SCRAM"; fail_dump "$t" "$name"; return; }
-  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start after the password change"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READONLY_POSTGRES_PASSWORD=ro-one || { ko "$t" "postgres did not start after the password change"; fail_dump "$t" "$name"; return; }
   wait_for_ro_login "$name" railway_readonly ro-one \
     || { ko "$t" "the credential was not set up once every password was SCRAM"; fail_dump "$t" "$name"; return; }
 
@@ -1921,7 +1950,7 @@ t_read_only_credential_md5_passwords() {
     -c "SET password_encryption = 'md5'" \
     -c "ALTER ROLE postgres PASSWORD 'set-by-hand'" >/dev/null 2>&1 \
     || { ko "$t" "could not store another superuser password as MD5"; fail_dump "$t" "$name"; return; }
-  ro_boot "$name" "$vol" -e READ_ONLY_PASSWORD=ro-one || { ko "$t" "postgres did not start with a superuser password set by hand"; fail_dump "$t" "$name"; return; }
+  ro_boot "$name" "$vol" -e READONLY_POSTGRES_PASSWORD=ro-one || { ko "$t" "postgres did not start with a superuser password set by hand"; fail_dump "$t" "$name"; return; }
   wait_for_log_line "$name" "still has an MD5 password" 60 \
     || { ko "$t" "the log does not say why the credential was not set up"; fail_dump "$t" "$name"; return; }
   out=$(docker exec "$name" psql -U postgres -At -c "SELECT rolpassword = 'md5' || md5('set-by-hand' || rolname) FROM pg_authid WHERE rolname = 'postgres'")
@@ -1929,7 +1958,7 @@ t_read_only_credential_md5_passwords() {
   out=$(docker exec "$name" psql -U postgres -At -c "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'railway_readonly'")
   assert_eq "$out" "f" "the read-only role cannot log in while an MD5 password exists" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
   if docker logs "$name" 2>&1 | grep -F "ro-one" >/dev/null; then
-    ko "$t" "READ_ONLY_PASSWORD reached the server log"; return
+    ko "$t" "READONLY_POSTGRES_PASSWORD reached the server log"; return
   fi
 
   ok "$t"
@@ -7188,6 +7217,7 @@ ALL_TESTS=(
   t_collation_drift_reindexes_before_refresh
   t_collation_drift_failed_reindex_keeps_stamps_stale
   t_read_only_credential_follows_the_variables
+  t_read_only_credential_reads_the_earlier_variable_names
   t_read_only_credential_leaves_a_foreign_role
   t_read_only_credential_md5_passwords
   t_invalid_bucket_skips_archive

@@ -5530,7 +5530,7 @@ ro_redeploy() {
   wait_for_replication "$scope" 2 240 >/dev/null 2>&1
 }
 
-# A cluster that already has data gets READ_ONLY_PASSWORD on a redeploy: the
+# A cluster that already has data gets READONLY_POSTGRES_PASSWORD on a redeploy: the
 # member that is the primary creates the role, the replicas receive it, it
 # reads and is refused every write, and it follows the variables on the next
 # redeploys (another password, then none). The password never reaches a
@@ -5550,11 +5550,11 @@ t_ha_read_only_credential_follows_the_variables() {
     -c "CREATE TABLE notes (id int primary key, body text)" \
     -c "INSERT INTO notes VALUES (1, 'kept')" >/dev/null \
     || { ko "$t" "superuser setup failed"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
-  assert_eq "$(psql_leader "$leader" -At -c "SELECT count(*) FROM pg_roles WHERE rolname = 'railway_readonly'")" "0" "no role without READ_ONLY_PASSWORD" \
+  assert_eq "$(psql_leader "$leader" -At -c "SELECT count(*) FROM pg_roles WHERE rolname = 'railway_readonly'")" "0" "no role without READONLY_POSTGRES_PASSWORD" \
     || { ko "$t" ""; teardown_scope "$scope"; return; }
 
-  leader=$(ro_redeploy "$scope" "$etcd_hosts" -e READ_ONLY_PASSWORD=ro-first-secret) \
-    || { ko "$t" "the cluster did not come back with READ_ONLY_PASSWORD"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  leader=$(ro_redeploy "$scope" "$etcd_hosts" -e READONLY_POSTGRES_PASSWORD=ro-first-secret) \
+    || { ko "$t" "the cluster did not come back with READONLY_POSTGRES_PASSWORD"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
   wait_for_ro_login "$leader" railway_readonly ro-first-secret \
     || { ko "$t" "railway_readonly was not accepted on the leader"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
   local out member replica=""
@@ -5575,21 +5575,21 @@ t_ha_read_only_credential_follows_the_variables() {
   out=$(ro_psql "$replica" railway_readonly ro-first-secret -d postgres -c "SELECT body FROM notes")
   assert_eq "$out" "kept" "reads on a replica" || { ko "$t" ""; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
 
-  leader=$(ro_redeploy "$scope" "$etcd_hosts" -e READ_ONLY_PASSWORD=ro-second-secret) \
+  leader=$(ro_redeploy "$scope" "$etcd_hosts" -e READONLY_POSTGRES_PASSWORD=ro-second-secret) \
     || { ko "$t" "the cluster did not come back with the new password"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
   wait_for_ro_login "$leader" railway_readonly ro-second-secret \
-    || { ko "$t" "the new READ_ONLY_PASSWORD was not accepted"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+    || { ko "$t" "the new READONLY_POSTGRES_PASSWORD was not accepted"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
   if [ "$(ro_psql "$leader" railway_readonly ro-first-secret -d postgres -c "SELECT 1" 2>/dev/null)" = "1" ]; then
-    ko "$t" "the previous READ_ONLY_PASSWORD is still accepted"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+    ko "$t" "the previous READONLY_POSTGRES_PASSWORD is still accepted"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
   fi
   for member in "$n1" "$n2" "$n3"; do
     if docker logs "$member" 2>&1 | grep -F -e ro-first-secret -e ro-second-secret >/dev/null; then
-      ko "$t" "READ_ONLY_PASSWORD reached the log of $member"; teardown_scope "$scope"; return
+      ko "$t" "READONLY_POSTGRES_PASSWORD reached the log of $member"; teardown_scope "$scope"; return
     fi
   done
 
   # An empty value is no password: no role this image created logs in.
-  leader=$(ro_redeploy "$scope" "$etcd_hosts" -e READ_ONLY_PASSWORD=) \
+  leader=$(ro_redeploy "$scope" "$etcd_hosts" -e READONLY_POSTGRES_PASSWORD=) \
     || { ko "$t" "the cluster did not come back without the password"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
   local deadline=$(($(date +%s) + 120)) can_login=""
   while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -5597,7 +5597,7 @@ t_ha_read_only_credential_follows_the_variables() {
     [ "$can_login" = "f" ] && break
     sleep 2
   done
-  assert_eq "$can_login" "f" "the role cannot log in once READ_ONLY_PASSWORD is gone" || { ko "$t" ""; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  assert_eq "$can_login" "f" "the role cannot log in once READONLY_POSTGRES_PASSWORD is gone" || { ko "$t" ""; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
   assert_eq "$(psql_leader "$leader" -At -c "SELECT body FROM notes")" "kept" "the data is untouched" || { ko "$t" ""; teardown_scope "$scope"; return; }
 
   ok "$t"
@@ -5606,7 +5606,7 @@ t_ha_read_only_credential_follows_the_variables() {
 }
 
 # A member promoted later applies its own variables. Only one replica carries
-# READ_ONLY_PASSWORD (a rolling redeploy caught half way): the primary, which
+# READONLY_POSTGRES_PASSWORD (a rolling redeploy caught half way): the primary, which
 # booted without it, has no role; the switchover to that replica creates it.
 # The former primary rejoins as a replica without the variable and takes
 # nothing away.
@@ -5626,7 +5626,7 @@ t_ha_read_only_credential_set_on_promotion() {
   for member in "$n1" "$n2" "$n3"; do
     if [ "$member" != "$leader" ]; then candidate="$member"; break; fi
   done
-  run_patroni_node "$scope" "$etcd_hosts" "$candidate" -e READ_ONLY_PASSWORD=ro-promoted
+  run_patroni_node "$scope" "$etcd_hosts" "$candidate" -e READONLY_POSTGRES_PASSWORD=ro-promoted
   wait_for_pg_accepting "$candidate" 240 || { ko "$t" "$candidate did not come back"; fail_dump "$t" "$candidate"; teardown_scope "$scope"; return; }
   wait_for_replication "$scope" 2 240 || { ko "$t" "$candidate did not stream again"; fail_dump "$t" "$candidate" "$leader"; teardown_scope "$scope"; return; }
   assert_eq "$(psql_leader "$leader" -At -c "SELECT count(*) FROM pg_roles WHERE rolname = 'railway_readonly'")" "0" "a replica that carries the variable creates nothing" \
@@ -5685,7 +5685,7 @@ t_ha_read_only_credential_survives_conversion() {
     || { ko "$t" "could not write the standalone image's role"; docker rm -f "${scope}-seed" >/dev/null 2>&1; teardown_scope "$scope"; return; }
   docker stop -t 30 "${scope}-seed" >/dev/null; docker rm "${scope}-seed" >/dev/null
 
-  _boot_adopting_node "$node" "$scope" "$etcd_hosts" "$vol" -e READ_ONLY_PASSWORD=ro-standalone
+  _boot_adopting_node "$node" "$scope" "$etcd_hosts" "$vol" -e READONLY_POSTGRES_PASSWORD=ro-standalone
   wait_for_node_leader "$node" 240 >/dev/null || { ko "$t" "no leader after adopting the volume"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
   wait_for_ro_login "$node" railway_readonly ro-standalone \
     || { ko "$t" "the role is not accepted on the converted member"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
@@ -5699,10 +5699,10 @@ t_ha_read_only_credential_survives_conversion() {
 
   # A new password on the converted member.
   docker rm -f "$node" >/dev/null 2>&1
-  _boot_adopting_node "$node" "$scope" "$etcd_hosts" "$vol" -e READ_ONLY_PASSWORD=ro-after
+  _boot_adopting_node "$node" "$scope" "$etcd_hosts" "$vol" -e READONLY_POSTGRES_PASSWORD=ro-after
   wait_for_node_leader "$node" 240 >/dev/null || { ko "$t" "no leader after the redeploy"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
   wait_for_ro_login "$node" railway_readonly ro-after \
-    || { ko "$t" "the new READ_ONLY_PASSWORD was not accepted"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
+    || { ko "$t" "the new READONLY_POSTGRES_PASSWORD was not accepted"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
 
   ok "$t"
   note "the standalone image's role kept working on the adopted volume and took a new password"
@@ -9783,7 +9783,7 @@ ALL_TESTS=(
   # editing the password variables and redeploying keeps the roles' passwords
   # (credential pin) — replication survives, the edit is a no-op
   t_ha_password_variable_edit_does_not_rotate
-  # the read-only credential follows READ_ONLY_PASSWORD on the primary
+  # the read-only credential follows READONLY_POSTGRES_PASSWORD on the primary
   t_ha_read_only_credential_follows_the_variables
   t_ha_read_only_credential_set_on_promotion
   t_ha_read_only_credential_survives_conversion
