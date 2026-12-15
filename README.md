@@ -21,7 +21,7 @@ Application
     ↓
 HAProxy ← Load balanced endpoint
     ├─ :5432 (read-write) → Primary only
-    └─ :5433 (read-only)  → Replicas (round-robin)
+    └─ :5433 (read-only)  → Replicas, those within the lag bound first
     ↓
 PostgreSQL Cluster
     ├─ postgres-1 (Leader)  ← Writes + Reads
@@ -467,7 +467,7 @@ postgresql://railway:${POSTGRES_PASSWORD}@${HAPROXY_TCP_PROXY_DOMAIN}/railway
 
 HAProxy automatically routes connections:
 - **Port 5432**: Routes to current Patroni leader (read-write)
-- **Port 5433**: Load-balances across healthy replicas (read-only)
+- **Port 5433**: Load-balances across healthy replicas (read-only), preferring the ones within the lag bound. While at least one replica is within it, a replica that has still not replayed WAL it received `HAPROXY_REPLICA_MAX_LAG_SECONDS` ago gets no new connection and keeps the ones it has. When every replica is past the bound, new connections go to all of them again. The port never reaches the primary: with no replica up it refuses the connection.
 
 ## Configuration
 
@@ -484,6 +484,7 @@ HAProxy automatically routes connections:
 | `POSTGRES_NODES` | (required for HAProxy) | Node list in format `host:pgport:patroniport,...` |
 | `HAPROXY_MAX_CONN` | `1000` | Maximum concurrent connections |
 | `HAPROXY_CHECK_INTERVAL` | `3s` | Backend health check interval |
+| `HAPROXY_REPLICA_MAX_LAG_SECONDS` | `10` | How far a replica's replay may be behind what it received and still be preferred for new connections on port 5433, up to `30`. `0` turns the bound off. Needs `HAPROXY_HEALTH_PORT`, and is measured to the precision of the check interval. |
 
 Control-plane credentials (see [Control-plane authentication](#control-plane-authentication)):
 

@@ -18,6 +18,9 @@ pub struct Config {
     /// If set, uses this port instead of the patroni port from POSTGRES_NODES.
     /// Set to 8009 to use the direct health server instead of Patroni API.
     pub health_port_override: Option<u16>,
+    /// How many seconds behind a replica may be and still be preferred for
+    /// new read connections on port 5433. `None` prefers none.
+    pub replica_max_lag_seconds: Option<u32>,
     /// Basic-auth account for the stats page when reached over the network.
     /// Loopback (the local monitor and the container healthcheck) never
     /// authenticates. `None` means no credential is available, and remote
@@ -62,6 +65,34 @@ pub(crate) fn resolve_stats_auth(
     Some(StatsAuth { user, password })
 }
 
+/// The default bound on a replica's replay lag, in seconds.
+pub(crate) const DEFAULT_REPLICA_MAX_LAG_SECONDS: u32 = 10;
+
+/// The longest bound that can be asked for. A replica more than half a minute
+/// behind is not serving current reads, and a bound that still preferred it
+/// would hide that; `0` is the explicit way to have no bound.
+pub(crate) const MAX_REPLICA_MAX_LAG_SECONDS: u32 = 30;
+
+/// `HAPROXY_REPLICA_MAX_LAG_SECONDS`: unset or empty is the default, `0`
+/// turns the bound off. Anything else that is not a whole number of seconds,
+/// or is above the maximum, fails the start: a value that silently dropped
+/// the bound would send reads to a lagging replica with nothing to show for
+/// it.
+pub(crate) fn parse_replica_max_lag(raw: Option<String>) -> Result<Option<u32>> {
+    let Some(raw) = raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+        return Ok(Some(DEFAULT_REPLICA_MAX_LAG_SECONDS));
+    };
+    let seconds = raw.parse::<u32>().context(format!(
+        "HAPROXY_REPLICA_MAX_LAG_SECONDS={raw} is not a whole number of seconds (0 turns the bound off)"
+    ))?;
+    if seconds > MAX_REPLICA_MAX_LAG_SECONDS {
+        anyhow::bail!(
+            "HAPROXY_REPLICA_MAX_LAG_SECONDS={raw} is more than the maximum of {MAX_REPLICA_MAX_LAG_SECONDS} seconds (0 turns the bound off)"
+        );
+    }
+    Ok((seconds > 0).then_some(seconds))
+}
+
 impl Config {
     /// Load configuration from environment variables
     pub fn from_env() -> Result<Self> {
@@ -92,6 +123,9 @@ impl Config {
                 ),
                 Err(_) => None,
             },
+            replica_max_lag_seconds: parse_replica_max_lag(
+                std::env::var("HAPROXY_REPLICA_MAX_LAG_SECONDS").ok(),
+            )?,
             stats_auth: resolve_stats_auth(
                 std::env::var("HAPROXY_STATS_USER").ok(),
                 std::env::var("HAPROXY_STATS_PASSWORD").ok(),
@@ -109,6 +143,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replica_max_lag_defaults_and_can_be_turned_off() {
+        assert_eq!(parse_replica_max_lag(None).unwrap(), Some(10));
+        assert_eq!(parse_replica_max_lag(Some("  ".into())).unwrap(), Some(10));
+        assert_eq!(parse_replica_max_lag(Some("5".into())).unwrap(), Some(5));
+        assert_eq!(parse_replica_max_lag(Some("30".into())).unwrap(), Some(30));
+        assert_eq!(parse_replica_max_lag(Some("0".into())).unwrap(), None);
+    }
+
+    #[test]
+    fn a_malformed_replica_max_lag_fails_the_start() {
+        for raw in ["10s", "-1", "1.5", "ten", "31", "600"] {
+            assert!(parse_replica_max_lag(Some(raw.into())).is_err(), "{raw}");
+        }
+    }
 
     fn s(v: &str) -> Option<String> {
         Some(v.to_string())
