@@ -13,10 +13,10 @@ use postgres_patroni::pgbackrest::read_wal_level;
 use postgres_patroni::{
     cert_expires_within, cert_key_is_p384, ensure_image_preload_libraries,
     ensure_standalone_max_connections, initdb_started_marker, is_patroni_enabled,
-    is_valid_x509v3_cert, major_upgrade, orphan_slots, otel_metrics, pgdata, ssl_dir,
-    standalone_collation, standalone_config_restore, standalone_old_datadir, standalone_pitr,
-    standalone_post_upgrade, standalone_restore, sudo_command, volume_lock, volume_root,
-    EXPECTED_VOLUME_MOUNT_PATH,
+    is_valid_x509v3_cert, major_upgrade, orphan_slots, otel_metrics, pgdata, read_only_credential,
+    ssl_dir, standalone_collation, standalone_config_restore, standalone_old_datadir,
+    standalone_pitr, standalone_post_upgrade, standalone_restore, sudo_command, volume_lock,
+    volume_root, EXPECTED_VOLUME_MOUNT_PATH,
 };
 use std::env;
 use std::io::Write;
@@ -645,6 +645,10 @@ async fn main() -> Result<()> {
             pgdata.clone(),
             volume_root(),
         ));
+
+        // The read-only credential (READ_ONLY_PASSWORD) follows the service's
+        // variables once the server accepts writes. In-process, as above.
+        tokio::spawn(read_only_credential::reconcile_after_boot());
 
         // After a major upgrade the ALTER SYSTEM settings are in a stash
         // beside the data directory: re-apply them one at a time once the
