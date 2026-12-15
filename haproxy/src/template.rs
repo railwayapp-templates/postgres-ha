@@ -61,6 +61,24 @@ fn generate_primary_backend(
     }
 }
 
+/// The read port's fallback. A replica that is down, or past the lag bound
+/// (its check answers 404, which takes it out of rotation), is not counted by
+/// `nbsrv`. With none left a new connection goes to the primary instead of
+/// being refused; one already open on the primary stays there after the
+/// replicas return, until it closes.
+const PRIMARY_SERVES_READS_WHEN_NO_REPLICA_CAN: &str =
+    "    use_backend postgresql_primary_backend if { nbsrv(postgresql_replicas_backend) eq 0 }\n";
+
+/// The URI of the replica check. The lag bound is sent only when the checks
+/// reach the image's own health server (`HAPROXY_HEALTH_PORT`): Patroni's
+/// API, which they reach otherwise, does not know the parameter.
+fn replica_check_uri(config: &Config) -> String {
+    match (config.health_port_override, config.replica_max_lag_seconds) {
+        (Some(_), Some(seconds)) => format!("/replica?max_replay_lag_seconds={seconds}"),
+        _ => "/replica".to_string(),
+    }
+}
+
 /// Generate replica backend configuration
 fn generate_replica_backend(
     config: &Config,
@@ -81,11 +99,19 @@ fn generate_replica_backend(
             r#"backend postgresql_replicas_backend
     balance leastconn
     option httpchk
-    http-check send meth GET uri /replica
+    http-check send meth GET uri {}
+    # A replica past the lag bound answers 404: it gets no new connection and
+    # keeps the ones it has. A 503 (not a replica, or unreachable) marks it
+    # down and shuts its sessions, as before.
+    http-check disable-on-404
     http-check expect status 200
     default-server inter {} fall 3 rise 2 fastinter {} downinter {} on-marked-down shutdown-sessions
 {}"#,
-            config.check_interval, config.check_fastinter, config.check_downinter, server_entries
+            replica_check_uri(config),
+            config.check_interval,
+            config.check_fastinter,
+            config.check_downinter,
+            server_entries
         )
     }
 }
@@ -97,6 +123,11 @@ pub fn generate_config(config: &Config, nodes: &[PostgresNode]) -> String {
         generate_server_entries(nodes, single_node_mode, config.health_port_override);
     let primary_backend = generate_primary_backend(config, &server_entries, single_node_mode);
     let replica_backend = generate_replica_backend(config, &server_entries, single_node_mode);
+    let replica_frontend_rules = if single_node_mode {
+        ""
+    } else {
+        PRIMARY_SERVES_READS_WHEN_NO_REPLICA_CAN
+    };
 
     format!(
         r#"global
@@ -142,10 +173,10 @@ frontend postgresql_primary
 
 {}
 
-# Replica PostgreSQL (read-only)
+# Reads: the replicas, or the primary when no replica can take them
 frontend postgresql_replicas
     bind :::5433 v4v6
-    default_backend postgresql_replicas_backend
+{}    default_backend postgresql_replicas_backend
 
 {}
 "#,
@@ -156,6 +187,7 @@ frontend postgresql_replicas
         config.timeout_check,
         generate_stats_listener(config),
         primary_backend,
+        replica_frontend_rules,
         replica_backend
     )
 }
@@ -212,10 +244,82 @@ mod tests {
             check_fastinter: "500ms".to_string(),
             check_downinter: "500ms".to_string(),
             health_port_override: None,
+            replica_max_lag_seconds: Some(10),
             stats_auth: None,
             probe_user: "postgres".to_string(),
             replica_identity: String::new(),
         }
+    }
+
+    fn replica_backend(config: &Config) -> String {
+        let nodes = parse_nodes(&config.postgres_nodes).unwrap();
+        let rendered = generate_config(config, &nodes);
+        rendered
+            .split("\nbackend postgresql_replicas_backend")
+            .nth(1)
+            .expect("replica backend")
+            .to_string()
+    }
+
+    #[test]
+    fn the_replica_check_carries_the_lag_bound_to_the_health_server() {
+        let mut config = test_config("pg-1:5432:8008,pg-2:5432:8008,pg-3:5432:8008");
+        config.health_port_override = Some(8009);
+        let backend = replica_backend(&config);
+        assert!(
+            backend.contains("http-check send meth GET uri /replica?max_replay_lag_seconds=10\n"),
+            "{backend}"
+        );
+        assert!(
+            backend.contains("\n    http-check disable-on-404\n"),
+            "{backend}"
+        );
+    }
+
+    #[test]
+    fn the_bound_is_not_sent_to_patronis_api_or_when_turned_off() {
+        // No HAPROXY_HEALTH_PORT: the checks reach Patroni, which would not
+        // know the parameter.
+        let config = test_config("pg-1:5432:8008,pg-2:5432:8008");
+        assert!(replica_backend(&config).contains("uri /replica\n"));
+
+        let mut off = test_config("pg-1:5432:8008,pg-2:5432:8008");
+        off.health_port_override = Some(8009);
+        off.replica_max_lag_seconds = None;
+        assert!(replica_backend(&off).contains("uri /replica\n"));
+    }
+
+    fn read_frontend(config: &Config) -> String {
+        let nodes = parse_nodes(&config.postgres_nodes).unwrap();
+        let rendered = generate_config(config, &nodes);
+        rendered
+            .split("\nfrontend postgresql_replicas\n")
+            .nth(1)
+            .expect("read frontend")
+            .split("\nbackend ")
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn the_primary_serves_reads_when_no_replica_can() {
+        let config = test_config("pg-1:5432:8008,pg-2:5432:8008");
+        assert_eq!(
+            read_frontend(&config).trim_end(),
+            "    bind :::5433 v4v6\n    use_backend postgresql_primary_backend if { nbsrv(postgresql_replicas_backend) eq 0 }\n    default_backend postgresql_replicas_backend"
+        );
+    }
+
+    #[test]
+    fn a_single_node_serves_its_reads_itself() {
+        // One unchecked server: it is always counted, so there is nothing to
+        // fall back from.
+        let config = test_config("pg-1:5432:8008");
+        assert_eq!(
+            read_frontend(&config).trim_end(),
+            "    bind :::5433 v4v6\n    default_backend postgresql_replicas_backend"
+        );
     }
 
     #[test]
@@ -252,6 +356,7 @@ mod stats_tests {
             check_fastinter: "500ms".into(),
             check_downinter: "500ms".into(),
             health_port_override: Some(8009),
+            replica_max_lag_seconds: Some(10),
             stats_auth,
             probe_user: "postgres".into(),
             replica_identity: String::new(),

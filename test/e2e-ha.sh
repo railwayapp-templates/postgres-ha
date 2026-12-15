@@ -7100,6 +7100,149 @@ t_haproxy_sli_probe_reports_the_path() {
   teardown_scope "$scope"
 }
 
+# Reads on the edge's port 5433 follow the lag bound. In front of a real
+# 3-node cluster with the checks on the nodes' health server (as the template
+# deploys it): connections land on the replicas only; a replica whose replay
+# is held back gets no new connection and keeps the session it has; with every
+# replica held back new connections land on the primary; once replay resumes
+# they return to the replicas, and the session opened on the primary meanwhile
+# is left alone. Replay is held by stopping the startup process, which is what
+# a replay conflict with a long query does to it, and nothing Patroni undoes.
+readlag_targets() {
+  local client="$1" h="$2" i
+  for i in 1 2 3 4 5 6; do
+    docker exec -e PGHOSTADDR= -e PGHOST= -e PGCONNECT_TIMEOUT=5 -e PGPASSWORD=test "$client" \
+      psql -h "$h" -p 5433 -U postgres -d postgres -At -c "SELECT host(inet_server_addr())" 2>/dev/null
+  done | sort -u | tr '\n' ' '
+}
+
+# readlag_wait_targets <client> <haproxy> <timeout> <address>... — true once
+# six fresh connections land on exactly the given addresses.
+readlag_wait_targets() {
+  local client="$1" h="$2" secs="$3"; shift 3
+  local want got
+  want=$(printf '%s\n' "$@" | sort -u | tr '\n' ' ')
+  local deadline=$(($(date +%s) + secs))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    got=$(readlag_targets "$client" "$h")
+    [ "$got" = "$want" ] && return 0
+    sleep 1
+  done
+  echo "wanted [${want}] got [${got}]" >&2
+  return 1
+}
+
+readlag_sessions() {
+  docker exec -u postgres "$1" psql -h /var/run/postgresql -At \
+    -c "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep($2)%'" 2>/dev/null
+}
+
+# Anchored at the start of the command line: the shell running this loop has
+# the pattern in its own, and would otherwise stop itself.
+readlag_signal_replay() {
+  docker exec -u postgres "$1" sh -c \
+    'for p in /proc/[0-9]*; do if tr "\0" " " < "$p/cmdline" 2>/dev/null | grep -q "^postgres: .*startup"; then kill -'"$2"' "${p#/proc/}"; fi; done'
+}
+
+t_haproxy_reads_follow_the_lag_bound() {
+  local t="t_haproxy_reads_follow_the_lag_bound"
+  local scope="t-readlag-${PG_VERSION}"
+  local h="${scope}-haproxy"
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  local n1 n2 n3
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 >/dev/null 2>&1 || { ko "$t" "replicas never streamed"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+
+  ensure_haproxy_image
+  docker rm -f "$h" >/dev/null 2>&1 || true
+  docker run -d --name "$h" --label "$HA_LABEL" --network "$NET" \
+    -e "POSTGRES_NODES=${n1}:5432:8008,${n2}:5432:8008,${n3}:5432:8008" \
+    -e "HAPROXY_HEALTH_PORT=8009" \
+    -e "HAPROXY_REPLICA_MAX_LAG_SECONDS=5" \
+    -e "HAPROXY_CHECK_INTERVAL=1s" \
+    -e "PGUSER=postgres" \
+    "$HAPROXY_IMAGE" >/dev/null
+
+  readlag_fail() {
+    ko "$t" "$1"
+    readlag_signal_replay "$n1" CONT; readlag_signal_replay "$n2" CONT; readlag_signal_replay "$n3" CONT
+    fail_dump "$t" "$h"
+    docker exec "$h" wget -qO- 'http://127.0.0.1:8404/stats;csv' 2>/dev/null | cut -d, -f1,2,18,20,21 >&2
+    docker rm -f "$h" >/dev/null 2>&1 || true
+    teardown_scope "$scope"
+  }
+
+  local n r1="" r2="" ip_leader ip_r1 ip_r2
+  for n in "$n1" "$n2" "$n3"; do
+    [ "$n" = "$leader" ] && continue
+    if [ -z "$r1" ]; then r1="$n"; else r2="$n"; fi
+  done
+  ip_leader=$(docker exec "$leader" sh -c 'hostname -i | cut -d" " -f1')
+  ip_r1=$(docker exec "$r1" sh -c 'hostname -i | cut -d" " -f1')
+  ip_r2=$(docker exec "$r2" sh -c 'hostname -i | cut -d" " -f1')
+
+  # 1. Both replicas, never the primary.
+  if ! readlag_wait_targets "$leader" "$h" 90 "$ip_r1" "$ip_r2"; then
+    readlag_fail "reads did not land on the two replicas of a healthy cluster"; return
+  fi
+
+  # 2. A long read on each replica (leastconn puts the second on the other
+  # one, and with one each, fresh connections keep going to both). Then one
+  # replica's replay stops while the primary keeps writing.
+  local i
+  for i in 1 2; do
+    docker exec -d -e PGHOSTADDR= -e PGHOST= -e PGPASSWORD=test "$leader" \
+      psql -h "$h" -p 5433 -U postgres -d postgres -c "SELECT pg_sleep(600)"
+    sleep 2
+  done
+  if [ "$(readlag_sessions "$r1" 600)" != "1" ] || [ "$(readlag_sessions "$r2" 600)" != "1" ]; then
+    readlag_fail "the two long reads are not one on each replica"; return
+  fi
+  if ! readlag_wait_targets "$leader" "$h" 30 "$ip_r1" "$ip_r2"; then
+    readlag_fail "with a long read on each replica, fresh reads stopped going to both"; return
+  fi
+  readlag_signal_replay "$r1" STOP
+  psql_leader "$leader" -q -c "CREATE TABLE readlag (i int)" -c "INSERT INTO readlag SELECT generate_series(1, 1000)"
+  if ! readlag_wait_targets "$leader" "$h" 60 "$ip_r2"; then
+    readlag_fail "a replica past the bound still takes new connections"; return
+  fi
+  if [ "$(readlag_sessions "$r1" 600)" != "1" ]; then
+    readlag_fail "the session on the lagging replica was cut"; return
+  fi
+
+  # 3. No replica within the bound: the primary serves the reads.
+  readlag_signal_replay "$r2" STOP
+  psql_leader "$leader" -q -c "INSERT INTO readlag SELECT generate_series(1, 1000)"
+  if ! readlag_wait_targets "$leader" "$h" 60 "$ip_leader"; then
+    readlag_fail "with every replica past the bound reads did not land on the primary"; return
+  fi
+  docker exec -d -e PGHOSTADDR= -e PGHOST= -e PGPASSWORD=test "$leader" \
+    psql -h "$h" -p 5433 -U postgres -d postgres -c "SELECT pg_sleep(601)"
+  sleep 2
+  if [ "$(readlag_sessions "$leader" 601)" != "1" ]; then
+    readlag_fail "the read opened meanwhile is not on the primary"; return
+  fi
+
+  # 4. Replay resumes: reads return to both replicas. The sessions on the
+  # replicas that lagged and the one opened on the primary all lived through
+  # it.
+  readlag_signal_replay "$r1" CONT
+  readlag_signal_replay "$r2" CONT
+  if ! readlag_wait_targets "$leader" "$h" 60 "$ip_r1" "$ip_r2"; then
+    readlag_fail "reads did not return to the replicas"; return
+  fi
+  if [ "$(readlag_sessions "$r1" 600)" != "1" ] || [ "$(readlag_sessions "$r2" 600)" != "1" ] \
+     || [ "$(readlag_sessions "$leader" 601)" != "1" ]; then
+    readlag_fail "a session was cut while the replicas lagged or when they returned"; return
+  fi
+
+  ok "$t"
+  docker rm -f "$h" >/dev/null 2>&1 || true
+  teardown_scope "$scope"
+}
+
 # Stopping the Patroni leader: the runner's mini-init forwards the signal,
 # Patroni stops Postgres with a checkpoint (fast mode), releases the leader
 # key on its way out, and the container exits 0 — so a replica can take the
@@ -9830,6 +9973,9 @@ ALL_TESTS=(
   # uptime SLI host probe: login-free handshake on the edge's own 5432, ok /
   # fail / back-to-back retry with rto_ms; stats access log silenced; etcd line
   t_haproxy_sli_probe_reports_the_path
+  # reads on 5433: lag bound drains a replica, primary serves when none
+  # qualifies, sessions survive both
+  t_haproxy_reads_follow_the_lag_bound
   # control-plane authentication: etcd RBAC + Patroni REST basic auth
   t_ha_control_plane_auth_enforced
   t_ha_restapi_auth_unenforced_still_sends_credential
