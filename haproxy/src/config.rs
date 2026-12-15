@@ -18,8 +18,8 @@ pub struct Config {
     /// If set, uses this port instead of the patroni port from POSTGRES_NODES.
     /// Set to 8009 to use the direct health server instead of Patroni API.
     pub health_port_override: Option<u16>,
-    /// How many seconds behind a replica may be and still get new read
-    /// connections on port 5433. `None` bounds nothing.
+    /// How many seconds behind a replica may be and still be preferred for
+    /// new read connections on port 5433. `None` prefers none.
     pub replica_max_lag_seconds: Option<u32>,
     /// Basic-auth account for the stats page when reached over the network.
     /// Loopback (the local monitor and the container healthcheck) never
@@ -68,16 +68,16 @@ pub(crate) fn resolve_stats_auth(
 /// The default bound on a replica's replay lag, in seconds.
 pub(crate) const DEFAULT_REPLICA_MAX_LAG_SECONDS: u32 = 10;
 
-/// The longest bound a node can measure: it remembers what it received for
-/// 15 minutes, and a bound near that would be measured on its oldest sample
-/// alone.
-pub(crate) const MAX_REPLICA_MAX_LAG_SECONDS: u32 = 600;
+/// The longest bound that can be asked for. A replica more than half a minute
+/// behind is not serving current reads, and a bound that still preferred it
+/// would hide that; `0` is the explicit way to have no bound.
+pub(crate) const MAX_REPLICA_MAX_LAG_SECONDS: u32 = 30;
 
 /// `HAPROXY_REPLICA_MAX_LAG_SECONDS`: unset or empty is the default, `0`
 /// turns the bound off. Anything else that is not a whole number of seconds,
-/// or is longer than a node can measure, fails the start: a value that
-/// silently dropped the bound would serve stale reads with nothing to show
-/// for it.
+/// or is above the maximum, fails the start: a value that silently dropped
+/// the bound would send reads to a lagging replica with nothing to show for
+/// it.
 pub(crate) fn parse_replica_max_lag(raw: Option<String>) -> Result<Option<u32>> {
     let Some(raw) = raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
         return Ok(Some(DEFAULT_REPLICA_MAX_LAG_SECONDS));
@@ -87,7 +87,7 @@ pub(crate) fn parse_replica_max_lag(raw: Option<String>) -> Result<Option<u32>> 
     ))?;
     if seconds > MAX_REPLICA_MAX_LAG_SECONDS {
         anyhow::bail!(
-            "HAPROXY_REPLICA_MAX_LAG_SECONDS={raw} is more than {MAX_REPLICA_MAX_LAG_SECONDS}, the longest lag a node can measure (0 turns the bound off)"
+            "HAPROXY_REPLICA_MAX_LAG_SECONDS={raw} is more than the maximum of {MAX_REPLICA_MAX_LAG_SECONDS} seconds (0 turns the bound off)"
         );
     }
     Ok((seconds > 0).then_some(seconds))
@@ -148,17 +148,14 @@ mod tests {
     fn replica_max_lag_defaults_and_can_be_turned_off() {
         assert_eq!(parse_replica_max_lag(None).unwrap(), Some(10));
         assert_eq!(parse_replica_max_lag(Some("  ".into())).unwrap(), Some(10));
+        assert_eq!(parse_replica_max_lag(Some("5".into())).unwrap(), Some(5));
         assert_eq!(parse_replica_max_lag(Some("30".into())).unwrap(), Some(30));
-        assert_eq!(
-            parse_replica_max_lag(Some("600".into())).unwrap(),
-            Some(600)
-        );
         assert_eq!(parse_replica_max_lag(Some("0".into())).unwrap(), None);
     }
 
     #[test]
     fn a_malformed_replica_max_lag_fails_the_start() {
-        for raw in ["10s", "-1", "1.5", "ten", "601"] {
+        for raw in ["10s", "-1", "1.5", "ten", "31", "600"] {
             assert!(parse_replica_max_lag(Some(raw.into())).is_err(), "{raw}");
         }
     }

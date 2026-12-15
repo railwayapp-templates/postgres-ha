@@ -31,7 +31,7 @@ const RECOVERY_SQL: &str = "SELECT pg_is_in_recovery(), \
 const SAMPLE_SPACING: Duration = Duration::from_secs(1);
 
 /// How far back received positions are kept. A bound longer than this can
-/// never be measured, so the proxy refuses to ask for one.
+/// never be measured; the proxy asks for 30 seconds at most.
 pub const HISTORY_RETENTION: Duration = Duration::from_secs(15 * 60);
 
 /// What this replica had received, and when, over the last minutes.
