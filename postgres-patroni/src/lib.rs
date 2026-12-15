@@ -14,6 +14,7 @@ pub mod otel_metrics;
 mod paths;
 pub mod patroni;
 pub mod pgbackrest;
+pub mod read_only_credential;
 mod ssl;
 pub mod standalone_collation;
 pub mod standalone_config_restore;

@@ -10,6 +10,7 @@ use common::{init_logging, Telemetry, TelemetryEvent};
 use postgres_patroni::bootstrap::{reconcile_pg_stat_statements, refresh_collation_versions};
 use postgres_patroni::pgbackrest::derive_pgbackrest_repo_path;
 use postgres_patroni::pgdata;
+use postgres_patroni::read_only_credential;
 use std::env;
 use std::fs;
 use tracing::info;
@@ -112,9 +113,14 @@ fn main() {
             .enable_all()
             .build()
         {
-            Ok(rt) => rt.block_on(refresh_collation_versions()),
+            // The read-only credential first: it is one short transaction,
+            // and a collation pass can hold this callback for a long time.
+            Ok(rt) => rt.block_on(async {
+                read_only_credential::reconcile_on_leader().await;
+                refresh_collation_versions().await;
+            }),
             Err(e) => {
-                tracing::warn!(error = %e, "collation-refresh: could not start; will retry on the next boot or promotion")
+                tracing::warn!(error = %e, "collation-refresh and read-only: could not start; will retry on the next boot or promotion")
             }
         }
     }

@@ -33,6 +33,7 @@ use postgres_patroni::patroni::{
     RestapiAddressSource,
 };
 use postgres_patroni::pgbackrest::{derive_pgbackrest_repo_path, read_wal_level};
+use postgres_patroni::read_only_credential;
 use postgres_patroni::wal_archive::{
     clamp, compute_volume_thresholds, detect_cpus, env_or_clamp, render_pgbackrest_conf,
     spawn_bootstrap_stanza_create, translate_wal_env_to_pgbackrest, validate_wal_archive_bucket,
@@ -1515,6 +1516,17 @@ fn spawn_collation_refresh() {
     });
 }
 
+/// The read-only credential follows this member's READ_ONLY_* variables when
+/// it boots as the primary; a member promoted later applies its own from
+/// on_role_change. Same gating as spawn_collation_refresh.
+fn spawn_read_only_credential() {
+    tokio::spawn(async move {
+        if wait_until_local_primary(Duration::from_secs(600)).await {
+            read_only_credential::reconcile_on_leader().await;
+        }
+    });
+}
+
 /// Wait until the local postgres both answers connections AND reports
 /// primary (`pg_is_in_recovery() = false`), or until `budget` elapses.
 /// Returns false on timeout.
@@ -2214,6 +2226,9 @@ async fn async_main() -> Result<()> {
     // Same boot trigger for the pg_stat_statements version reconcile — and
     // the same on_role_change frequency-gap coverage on promotion.
     spawn_extension_reconcile();
+
+    // The read-only credential (READ_ONLY_PASSWORD), on the same trigger.
+    spawn_read_only_credential();
 
     // Spawn the leader-only backup watcher. Mirrors postgres-ssl
     // pgbackrest-backup-watcher.sh. Each iteration re-checks Patroni's

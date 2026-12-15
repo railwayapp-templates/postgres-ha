@@ -5492,6 +5492,223 @@ t_ha_password_variable_edit_does_not_rotate() {
   teardown_scope "$scope"
 }
 
+# ----- read-only credential ---------------------------------------------------
+
+# psql as <role> with <password> over the member's own network address, the
+# route that asks for a password (the socket and loopback are trust). Prints
+# psql's stdout and stderr; the exit status is psql's.
+ro_psql() {
+  local container="$1" role="$2" password="$3"; shift 3
+  docker exec -e PGHOSTADDR= -e PGHOST= -e PGCONNECT_TIMEOUT=5 \
+    -e "PGPASSWORD=$password" -e "PGUSER=$role" "$container" \
+    sh -c 'psql -h "$(hostname -i | cut -d" " -f1)" -v ON_ERROR_STOP=1 -At "$@" 2>&1' psql "$@"
+}
+
+# wait_for_ro_login <container> <role> <password> [secs]: the role is set up a
+# moment after the member becomes the primary, and reaches a replica by WAL.
+wait_for_ro_login() {
+  local deadline=$(($(date +%s) + ${4:-120}))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    [ "$(ro_psql "$1" "$2" "$3" -d postgres -c "SELECT 1" 2>/dev/null)" = "1" ] && return 0
+    sleep 2
+  done
+  return 1
+}
+
+# ro_redeploy <scope> <etcd_hosts> <docker run args...>: every member comes
+# back with these variables. Prints the leader. Gated on every member's own
+# postmaster, see t_ha_password_variable_edit_does_not_rotate.
+ro_redeploy() {
+  local scope="$1" etcd_hosts="$2" n; shift 2
+  for n in "${scope}-pg-1" "${scope}-pg-2" "${scope}-pg-3"; do
+    run_patroni_node "$scope" "$etcd_hosts" "$n" "$@"
+  done
+  for n in "${scope}-pg-1" "${scope}-pg-2" "${scope}-pg-3"; do
+    wait_for_pg_accepting "$n" 240 || return 1
+  done
+  wait_for_leader "$scope" 240 || return 1
+  wait_for_replication "$scope" 2 240 >/dev/null 2>&1
+}
+
+# A cluster that already has data gets READ_ONLY_PASSWORD on a redeploy: the
+# member that is the primary creates the role, the replicas receive it, it
+# reads and is refused every write, and it follows the variables on the next
+# redeploys (another password, then none). The password never reaches a
+# member's log.
+t_ha_read_only_credential_follows_the_variables() {
+  local t=t_ha_read_only_credential_follows_the_variables
+  if [ "$PG_VERSION" -lt 14 ]; then
+    ok "$t"; note "skipped: pg_read_all_data ships from Postgres 14"; return
+  fi
+  local scope=t-ro-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  psql_leader "$leader" -v ON_ERROR_STOP=1 -q \
+    -c "CREATE TABLE notes (id int primary key, body text)" \
+    -c "INSERT INTO notes VALUES (1, 'kept')" >/dev/null \
+    || { ko "$t" "superuser setup failed"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  assert_eq "$(psql_leader "$leader" -At -c "SELECT count(*) FROM pg_roles WHERE rolname = 'railway_readonly'")" "0" "no role without READ_ONLY_PASSWORD" \
+    || { ko "$t" ""; teardown_scope "$scope"; return; }
+
+  leader=$(ro_redeploy "$scope" "$etcd_hosts" -e READ_ONLY_PASSWORD=ro-first-secret) \
+    || { ko "$t" "the cluster did not come back with READ_ONLY_PASSWORD"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_ro_login "$leader" railway_readonly ro-first-secret \
+    || { ko "$t" "railway_readonly was not accepted on the leader"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  local out member replica=""
+  out=$(ro_psql "$leader" railway_readonly ro-first-secret -d postgres -c "SELECT body FROM notes")
+  assert_eq "$out" "kept" "reads the data that was there before the role" || { ko "$t" ""; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  out=$(ro_psql "$leader" railway_readonly ro-first-secret -d postgres -c "INSERT INTO notes VALUES (2, 'x')")
+  assert_contains "$out" "read-only transaction" "an INSERT is refused" || { ko "$t" ""; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  out=$(ro_psql "$leader" railway_readonly ro-first-secret -d postgres -c "SET default_transaction_read_only = off" -c "INSERT INTO notes VALUES (2, 'x')")
+  assert_contains "$out" "permission denied" "an INSERT is refused with the session setting turned off" || { ko "$t" ""; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  out=$(psql_leader "$leader" -At -c "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls FROM pg_roles WHERE rolname = 'railway_readonly'")
+  assert_eq "$out" "f|f|f|f|f" "the role holds no attribute beyond LOGIN" || { ko "$t" ""; teardown_scope "$scope"; return; }
+
+  for member in "$n1" "$n2" "$n3"; do
+    if [ "$member" != "$leader" ]; then replica="$member"; break; fi
+  done
+  wait_for_ro_login "$replica" railway_readonly ro-first-secret \
+    || { ko "$t" "railway_readonly was not accepted on the replica $replica"; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
+  out=$(ro_psql "$replica" railway_readonly ro-first-secret -d postgres -c "SELECT body FROM notes")
+  assert_eq "$out" "kept" "reads on a replica" || { ko "$t" ""; fail_dump "$t" "$replica"; teardown_scope "$scope"; return; }
+
+  leader=$(ro_redeploy "$scope" "$etcd_hosts" -e READ_ONLY_PASSWORD=ro-second-secret) \
+    || { ko "$t" "the cluster did not come back with the new password"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_ro_login "$leader" railway_readonly ro-second-secret \
+    || { ko "$t" "the new READ_ONLY_PASSWORD was not accepted"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  if [ "$(ro_psql "$leader" railway_readonly ro-first-secret -d postgres -c "SELECT 1" 2>/dev/null)" = "1" ]; then
+    ko "$t" "the previous READ_ONLY_PASSWORD is still accepted"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+  for member in "$n1" "$n2" "$n3"; do
+    if docker logs "$member" 2>&1 | grep -F -e ro-first-secret -e ro-second-secret >/dev/null; then
+      ko "$t" "READ_ONLY_PASSWORD reached the log of $member"; teardown_scope "$scope"; return
+    fi
+  done
+
+  # An empty value is no password: no role this image created logs in.
+  leader=$(ro_redeploy "$scope" "$etcd_hosts" -e READ_ONLY_PASSWORD=) \
+    || { ko "$t" "the cluster did not come back without the password"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  local deadline=$(($(date +%s) + 120)) can_login=""
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    can_login=$(psql_leader "$leader" -At -c "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'railway_readonly'" 2>/dev/null)
+    [ "$can_login" = "f" ] && break
+    sleep 2
+  done
+  assert_eq "$can_login" "f" "the role cannot log in once READ_ONLY_PASSWORD is gone" || { ko "$t" ""; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+  assert_eq "$(psql_leader "$leader" -At -c "SELECT body FROM notes")" "kept" "the data is untouched" || { ko "$t" ""; teardown_scope "$scope"; return; }
+
+  ok "$t"
+  note "role created on a cluster with data, read on $replica, followed two redeploys; last leader=$leader"
+  teardown_scope "$scope"
+}
+
+# A member promoted later applies its own variables. Only one replica carries
+# READ_ONLY_PASSWORD (a rolling redeploy caught half way): the primary, which
+# booted without it, has no role; the switchover to that replica creates it.
+# The former primary rejoins as a replica without the variable and takes
+# nothing away.
+t_ha_read_only_credential_set_on_promotion() {
+  local t=t_ha_read_only_credential_set_on_promotion
+  if [ "$PG_VERSION" -lt 14 ]; then
+    ok "$t"; note "skipped: pg_read_all_data ships from Postgres 14"; return
+  fi
+  local scope=t-ropromo-${PG_VERSION}
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+  local leader
+  leader=$(wait_for_leader "$scope" 240) || { ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  local member candidate=""
+  for member in "$n1" "$n2" "$n3"; do
+    if [ "$member" != "$leader" ]; then candidate="$member"; break; fi
+  done
+  run_patroni_node "$scope" "$etcd_hosts" "$candidate" -e READ_ONLY_PASSWORD=ro-promoted
+  wait_for_pg_accepting "$candidate" 240 || { ko "$t" "$candidate did not come back"; fail_dump "$t" "$candidate"; teardown_scope "$scope"; return; }
+  wait_for_replication "$scope" 2 240 || { ko "$t" "$candidate did not stream again"; fail_dump "$t" "$candidate" "$leader"; teardown_scope "$scope"; return; }
+  assert_eq "$(psql_leader "$leader" -At -c "SELECT count(*) FROM pg_roles WHERE rolname = 'railway_readonly'")" "0" "a replica that carries the variable creates nothing" \
+    || { ko "$t" ""; fail_dump "$t" "$candidate"; teardown_scope "$scope"; return; }
+
+  local old_leader="$leader"
+  if ! docker exec "$old_leader" patronictl -c /etc/patroni/patroni.yml switchover "$scope" \
+       --leader "$old_leader" --candidate "$candidate" --force >/dev/null 2>&1; then
+    ko "$t" "switchover to $candidate failed"; fail_dump "$t" "$candidate" "$old_leader"; teardown_scope "$scope"; return
+  fi
+  leader=$(wait_for_new_leader "$old_leader" 180 "$n1" "$n2" "$n3") || { ko "$t" "no leader after the switchover"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return; }
+  assert_eq "$leader" "$candidate" "the member that carries the variable leads" || { ko "$t" ""; teardown_scope "$scope"; return; }
+  wait_for_ro_login "$leader" railway_readonly ro-promoted \
+    || { ko "$t" "the promoted member did not set up the role"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return; }
+
+  wait_for_replication "$scope" 2 240 || { ko "$t" "$old_leader did not rejoin"; fail_dump "$t" "$old_leader"; teardown_scope "$scope"; return; }
+  wait_for_ro_login "$old_leader" railway_readonly ro-promoted \
+    || { ko "$t" "the role is not accepted on $old_leader, a replica now"; fail_dump "$t" "$old_leader"; teardown_scope "$scope"; return; }
+
+  ok "$t"
+  note "$old_leader led without the variable; $leader set the role up on promotion"
+  teardown_scope "$scope"
+}
+
+# A standalone database that has the credential is converted to HA: the role
+# the standalone image created (same name, same marker comment) is on the
+# volume the first member adopts. With the variables carried over it keeps
+# its password and goes on reading; a new password on the member is applied.
+t_ha_read_only_credential_survives_conversion() {
+  local t=t_ha_read_only_credential_survives_conversion
+  if [ "$PG_VERSION" -lt 14 ]; then
+    ok "$t"; note "skipped: pg_read_all_data ships from Postgres 14"; return
+  fi
+  local scope=t-roconv-${PG_VERSION}
+  local node="${scope}-pg-1" vol="${scope}-pg-1-vol"
+  local etcd_hosts; etcd_hosts=$(setup_etcd_cluster "$scope")
+  new_volume "$vol"
+  _seed_standalone_pgdata "$vol" "${scope}-seed" replica \
+    || { ko "$t" "failed to seed a standalone data directory"; teardown_scope "$scope"; return; }
+  # What the standalone image leaves behind, written by a stock server.
+  docker run -d --name "${scope}-seed" --label "$HA_LABEL" --network "$NET" \
+    -e PGDATA=/var/lib/postgresql/data/pgdata -v "${vol}:/var/lib/postgresql/data" \
+    "postgres:${PG_VERSION}" >/dev/null
+  local up=0 _i
+  for _i in $(seq 1 60); do
+    if docker exec "${scope}-seed" pg_isready -U postgres -h localhost -q >/dev/null 2>&1; then up=1; break; fi
+    sleep 1
+  done
+  [ "$up" = 1 ] && docker exec "${scope}-seed" psql -U postgres -v ON_ERROR_STOP=1 -q \
+    -c "CREATE TABLE notes (id int primary key, body text)" \
+    -c "INSERT INTO notes VALUES (1, 'kept')" \
+    -c "CREATE ROLE railway_readonly LOGIN PASSWORD 'ro-standalone'" \
+    -c "COMMENT ON ROLE railway_readonly IS 'Railway read-only credential'" \
+    -c "ALTER ROLE railway_readonly SET default_transaction_read_only = on" \
+    -c "GRANT pg_read_all_data TO railway_readonly" >/dev/null \
+    || { ko "$t" "could not write the standalone image's role"; docker rm -f "${scope}-seed" >/dev/null 2>&1; teardown_scope "$scope"; return; }
+  docker stop -t 30 "${scope}-seed" >/dev/null; docker rm "${scope}-seed" >/dev/null
+
+  _boot_adopting_node "$node" "$scope" "$etcd_hosts" "$vol" -e READ_ONLY_PASSWORD=ro-standalone
+  wait_for_node_leader "$node" 240 >/dev/null || { ko "$t" "no leader after adopting the volume"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
+  wait_for_ro_login "$node" railway_readonly ro-standalone \
+    || { ko "$t" "the role is not accepted on the converted member"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
+  wait_for_log_line "$node" 'is ready (reads every database' 60 \
+    || { ko "$t" "the member did not take the role as its own"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
+  local out
+  out=$(ro_psql "$node" railway_readonly ro-standalone -d postgres -c "SELECT body FROM notes")
+  assert_eq "$out" "kept" "reads the data it read before the conversion" || { ko "$t" ""; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
+  out=$(ro_psql "$node" railway_readonly ro-standalone -d postgres -c "INSERT INTO notes VALUES (2, 'x')")
+  assert_contains "$out" "read-only transaction" "an INSERT is refused" || { ko "$t" ""; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
+
+  # A new password on the converted member.
+  docker rm -f "$node" >/dev/null 2>&1
+  _boot_adopting_node "$node" "$scope" "$etcd_hosts" "$vol" -e READ_ONLY_PASSWORD=ro-after
+  wait_for_node_leader "$node" 240 >/dev/null || { ko "$t" "no leader after the redeploy"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
+  wait_for_ro_login "$node" railway_readonly ro-after \
+    || { ko "$t" "the new READ_ONLY_PASSWORD was not accepted"; fail_dump "$t" "$node"; teardown_scope "$scope"; return; }
+
+  ok "$t"
+  note "the standalone image's role kept working on the adopted volume and took a new password"
+  teardown_scope "$scope"
+}
+
 # H7. Failover handoff: kill the leader, new leader is elected, NEW
 # leader's watcher takes over within one poll cycle. Archive head
 # keeps growing without gap. The marquee HA test.
@@ -6151,7 +6368,7 @@ _seed_standalone_pgdata() {
 # Boot a single HA node adopting an already-seeded volume. Mirrors the
 # converted root (postgres-1) in a standalone→HA conversion.
 _boot_adopting_node() {
-  local node="$1" scope="$2" etcd_hosts="$3" vol="$4"
+  local node="$1" scope="$2" etcd_hosts="$3" vol="$4"; shift 4
   docker run -d --name "$node" --label "$HA_LABEL" --network "$NET" --hostname "$node" \
     -e PATRONI_ENABLED=true \
     -e PATRONI_NAME="$node" \
@@ -6163,6 +6380,7 @@ _boot_adopting_node() {
     -e PATRONI_REPLICATION_PASSWORD=replpass \
     -e PATRONI_SUPERUSER_PASSWORD=test \
     -e PGDATA=/var/lib/postgresql/data/pgdata \
+    "$@" \
     -v "${vol}:/var/lib/postgresql/data" \
     "$IMAGE" >/dev/null
 }
@@ -9565,6 +9783,10 @@ ALL_TESTS=(
   # editing the password variables and redeploying keeps the roles' passwords
   # (credential pin) — replication survives, the edit is a no-op
   t_ha_password_variable_edit_does_not_rotate
+  # the read-only credential follows READ_ONLY_PASSWORD on the primary
+  t_ha_read_only_credential_follows_the_variables
+  t_ha_read_only_credential_set_on_promotion
+  t_ha_read_only_credential_survives_conversion
   t_ha_failover_watcher_handoff
   # catalog-history adoption on promotion (S3 catalog fix)
   t_ha_failover_adopts_catalog_history
