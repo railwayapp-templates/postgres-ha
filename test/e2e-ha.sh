@@ -4893,6 +4893,312 @@ t_ha_major_upgrade_back_to_back() {
   teardown_scope "$scope"
 }
 
+# ----- restore of a snapshot taken around a failover pause --------------------
+#
+# Patroni keeps a copy of the cluster's dynamic config in
+# $PGDATA/patroni.dynamic.json and runs on that copy whenever DCS has no
+# /config key; `pause` is one of its keys. Railway's restore copies one volume
+# snapshot onto every member and gives etcd new empty volumes, so a snapshot
+# taken while failover was paused (the major-upgrade window, and the moments
+# after its resume until the member rewrites the copy) restores into a cluster
+# whose every member reads pause=true from its own data directory against an
+# empty DCS. A paused Patroni neither initializes the cluster, nor takes the
+# leader lock, nor starts a stopped Postgres, and nothing in the restored
+# cluster can lift a pause DCS never held. 2026-12-16: the post-upgrade backup
+# of a 17->18 upgrade, restored seven minutes after it was taken, came up with
+# no primary until someone started Postgres by hand 17 minutes later.
+
+RP_CACHE=/var/lib/postgresql/data/pgdata/patroni.dynamic.json
+RP_READ_PAUSE='
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+except Exception:
+    print("unreadable")
+    sys.exit(0)
+print({True: "true", False: "false"}.get(cfg.get("pause"), "absent"))'
+
+# The pause key of a running member's cached dynamic config:
+# true, false, absent or unreadable.
+rp_member_cached_pause() {
+  docker exec "$1" python3 -c "$RP_READ_PAUSE" "$RP_CACHE" 2>/dev/null
+}
+
+# The same, read from a volume no container runs on.
+rp_volume_cached_pause() {
+  docker run --rm -u 0 --entrypoint python3 -v "$1:/var/lib/postgresql/data:ro" \
+    "$IMAGE" -c "$RP_READ_PAUSE" "$RP_CACHE" 2>/dev/null
+}
+
+rp_copy_volume() {
+  docker run --rm -u 0 --entrypoint /bin/bash -v "$1:/src:ro" -v "$2:/dst" \
+    "$IMAGE" -c 'cp -a /src/. /dst/' >/dev/null 2>&1
+}
+
+# Copy a running member's volume as a volume snapshot would see it: the
+# member is frozen for the length of the copy, so no file moves under it.
+rp_snapshot_member() {
+  local member="$1" dst="$2" rc
+  new_volume "$dst"
+  docker pause "$member" >/dev/null || return 1
+  rp_copy_volume "${member}-vol" "$dst"
+  rc=$?
+  docker unpause "$member" >/dev/null 2>&1
+  return "$rc"
+}
+
+# PATCH pause=<true|false> on the leader as mono does, confirmed by read-back.
+rp_set_pause() {
+  local leader="$1" want="$2" deadline got
+  docker exec "$leader" curl -sf -X PATCH -H "Content-Type: application/json" \
+    -d "{\"pause\":${want}}" http://localhost:8008/config >/dev/null || return 1
+  deadline=$(($(date +%s) + 60))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    got=false
+    docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null \
+      | grep -qE '"pause":[[:space:]]*true' && got=true
+    [ "$got" = "$want" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Wait until every given member's cached dynamic config says pause=<want>.
+rp_wait_cached_pause() {
+  local want="$1" timeout_secs="$2"; shift 2
+  local deadline=$(($(date +%s) + timeout_secs)) n all
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    all=1
+    for n in "$@"; do
+      [ "$(rp_member_cached_pause "$n")" = "$want" ] || all=0
+    done
+    [ "$all" = 1 ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+rp_teardown() {
+  teardown_scope "$1"
+  docker volume rm "${1}-snap-vol" >/dev/null 2>&1 || true
+}
+
+# One restore: a three-member cluster, a snapshot of its leader's volume
+# taken <when> relative to a failover pause, then that snapshot on all three
+# members against a new empty etcd, which is what the product's restore of a
+# cluster backup does.
+#   paused     snapshot inside the paused window
+#   resumed    snapshot one second after the resume was confirmed, the order
+#              the upgrade workflow runs its post-upgrade backup in
+#   etcd-late  snapshot inside the paused window, and the restored members
+#              boot before the new etcd exists: etcd arrives after the boot's
+#              first wait for it has run out
+rp_restore_case() {
+  local t="$1" scope="$2" when="$3"
+  local snap="${scope}-snap-vol" dropped='dropping the pause'
+  local etcd_hosts n1 n2 n3 n leader
+  etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+  leader=$(wait_for_leader "$scope" 240) || {
+    ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; rp_teardown "$scope"; return
+  }
+  wait_for_replication "$scope" 2 240 || {
+    ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; rp_teardown "$scope"; return
+  }
+  if ! psql_leader "$leader" -v ON_ERROR_STOP=1 -q -c \
+      "CREATE TABLE restore_pause_probe(v text); INSERT INTO restore_pause_probe VALUES ('before-snapshot'); CHECKPOINT;" >/dev/null 2>&1; then
+    ko "$t" "fixture creation failed"; fail_dump "$t" "$leader"; rp_teardown "$scope"; return
+  fi
+
+  if ! rp_set_pause "$leader" true; then
+    ko "$t" "Patroni never confirmed pause=true"; fail_dump "$t" "$leader"; rp_teardown "$scope"; return
+  fi
+  if ! rp_wait_cached_pause true 60 "$n1" "$n2" "$n3"; then
+    ko "$t" "the members' cached dynamic config never showed pause=true ($n1=$(rp_member_cached_pause "$n1") $n2=$(rp_member_cached_pause "$n2") $n3=$(rp_member_cached_pause "$n3"))"
+    rp_teardown "$scope"; return
+  fi
+
+  local live_after_resume=""
+  if [ "$when" = resumed ]; then
+    if ! rp_set_pause "$leader" false; then
+      ko "$t" "Patroni never confirmed the resume"; fail_dump "$t" "$leader"; rp_teardown "$scope"; return
+    fi
+    sleep 1
+    live_after_resume=" (cached pause on the live members 1 s after the resume: $n1=$(rp_member_cached_pause "$n1") $n2=$(rp_member_cached_pause "$n2") $n3=$(rp_member_cached_pause "$n3"))"
+  fi
+  if ! rp_snapshot_member "$leader" "$snap"; then
+    ko "$t" "could not snapshot $leader's volume"; rp_teardown "$scope"; return
+  fi
+  local snap_pause; snap_pause=$(rp_volume_cached_pause "$snap")
+  if [ "$when" != resumed ] && [ "$snap_pause" != true ]; then
+    ko "$t" "the snapshot taken inside the paused window does not carry pause=true (got '$snap_pause'), so this run tests nothing"
+    rp_teardown "$scope"; return
+  fi
+
+  # The restore: the old members and the old etcd are gone, every member gets
+  # the snapshot, etcd starts empty.
+  teardown_scope "$scope"
+  [ "$when" = etcd-late ] || etcd_hosts=$(setup_etcd_cluster "$scope")
+  for n in "$n1" "$n2" "$n3"; do
+    new_volume "${n}-vol"
+    if ! rp_copy_volume "$snap" "${n}-vol"; then
+      ko "$t" "could not copy the snapshot onto ${n}-vol"; rp_teardown "$scope"; return
+    fi
+  done
+  for n in "$n1" "$n2" "$n3"; do
+    run_patroni_node "$scope" "$etcd_hosts" "$n" -e PATRONI_ADOPT_EXISTING_DATA=true
+  done
+  if [ "$when" = etcd-late ]; then
+    # Every member must have run out its first wait for etcd, and still be
+    # asking, before etcd exists.
+    local asking='asking again before starting Patroni' deadline waiting
+    deadline=$(($(date +%s) + 180))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      waiting=0
+      for n in "$n1" "$n2" "$n3"; do
+        logs_match "$n" "$asking" && waiting=$((waiting + 1))
+      done
+      [ "$waiting" -eq 3 ] && break
+      sleep 3
+    done
+    if [ "$waiting" -ne 3 ]; then
+      ko "$t" "only $waiting of 3 members kept asking etcd before starting Patroni on a paused cached config"
+      fail_dump "$t" "$n1" "$n2" "$n3"; rp_teardown "$scope"; return
+    fi
+    # The runner's own line before it spawns Patroni, and Patroni's first
+    # line when it finds no etcd.
+    for n in "$n1" "$n2" "$n3"; do
+      if logs_match "$n" 'Starting Patroni .*scope|INFO: waiting on etcd'; then
+        ko "$t" "$n started Patroni on a paused cached config before etcd answered"
+        fail_dump "$t" "$n"; rp_teardown "$scope"; return
+      fi
+    done
+    setup_etcd_cluster "$scope" >/dev/null
+  fi
+
+  leader=$(wait_for_leader "$scope" 180) || {
+    local stuck=0 lockless=0
+    for n in "$n1" "$n2" "$n3"; do
+      logs_match "$n" 'PAUSE: postgres is not running' && stuck=$((stuck + 1))
+      logs_match "$n" 'Lock owner: None' && lockless=$((lockless + 1))
+    done
+    ko "$t" "no primary 180 s after restoring the snapshot onto an empty etcd (snapshot's cached pause: $snap_pause; members logging 'PAUSE: postgres is not running': $stuck of 3, 'Lock owner: None': $lockless of 3; /service/${scope}/config in etcd: '$(docker exec "${scope}-etcd-1" etcdctl get "/service/${scope}/config" --print-value-only 2>/dev/null)')"
+    fail_dump "$t" "$n1" "$n2" "$n3"; rp_teardown "$scope"; return
+  }
+  local row; row=$(psql_leader "$leader" -At -c "SELECT v FROM restore_pause_probe" 2>/dev/null)
+  if [ "$row" != before-snapshot ]; then
+    ko "$t" "the restored primary does not hold the snapshot's row (got '$row')"
+    fail_dump "$t" "$leader"; rp_teardown "$scope"; return
+  fi
+  if ! psql_leader "$leader" -v ON_ERROR_STOP=1 -q -c \
+      "INSERT INTO restore_pause_probe VALUES ('after-restore')" >/dev/null 2>&1; then
+    ko "$t" "the restored primary refuses a write"; fail_dump "$t" "$leader"; rp_teardown "$scope"; return
+  fi
+  if docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null \
+      | grep -qE '"pause":[[:space:]]*true'; then
+    ko "$t" "the restored cluster's DCS config is paused: the snapshot's pause was written into the new DCS"
+    rp_teardown "$scope"; return
+  fi
+  if ! wait_for_replication "$scope" 2 240; then
+    ko "$t" "the restored replicas did not stream from $leader"
+    fail_dump "$t" "$n1" "$n2" "$n3"; rp_teardown "$scope"; return
+  fi
+  # The boot that drops a snapshot's pause says so; a boot with no pause to
+  # drop says nothing.
+  local said=0
+  for n in "$n1" "$n2" "$n3"; do
+    logs_match "$n" "$dropped" && said=$((said + 1))
+  done
+  if [ "$snap_pause" = true ] && [ "$said" -eq 0 ]; then
+    ko "$t" "no member logged that it dropped the snapshot's pause"
+    fail_dump "$t" "$n1" "$n2" "$n3"; rp_teardown "$scope"; return
+  fi
+  if [ "$snap_pause" != true ] && [ "$said" -ne 0 ]; then
+    ko "$t" "$said members logged a dropped pause although the snapshot carried none (cached pause: $snap_pause)"
+    fail_dump "$t" "$n1" "$n2" "$n3"; rp_teardown "$scope"; return
+  fi
+
+  ok "$t"
+  note "snapshot taken ${when}: cached pause in it '$snap_pause'${live_after_resume}; restored onto an empty etcd, leader=$leader, 2 replicas streaming, $said of 3 members logged the drop"
+  rp_teardown "$scope"
+}
+
+t_ha_restore_of_snapshot_taken_while_paused_elects_a_primary() {
+  rp_restore_case "${FUNCNAME[0]}" "t-rpause-${PG_VERSION}" paused
+}
+
+t_ha_restore_of_snapshot_taken_after_resume_elects_a_primary() {
+  rp_restore_case "${FUNCNAME[0]}" "t-rresume-${PG_VERSION}" resumed
+}
+
+t_ha_restore_of_paused_snapshot_before_etcd_answers_elects_a_primary() {
+  rp_restore_case "${FUNCNAME[0]}" "t-rlate-${PG_VERSION}" etcd-late
+}
+
+# The other side of the same rule: while DCS holds the cluster, a pause is the
+# cluster's and a member that restarts inside the window keeps it. The upgrade
+# workflow redeploys every member under pause and depends on this.
+t_ha_member_restart_inside_pause_keeps_the_pause() {
+  local t="${FUNCNAME[0]}" scope="t-rkeep-${PG_VERSION}"
+  local etcd_hosts n1 n2 n3 n leader replica=""
+  etcd_hosts=$(setup_etcd_cluster "$scope")
+  read -r n1 n2 n3 < <(setup_patroni_cluster "$scope" "$etcd_hosts")
+  leader=$(wait_for_leader "$scope" 240) || {
+    ko "$t" "no leader elected"; fail_dump "$t" "$n1" "$n2" "$n3"; teardown_scope "$scope"; return
+  }
+  wait_for_replication "$scope" 2 240 || {
+    ko "$t" "replicas did not stream"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  }
+  for n in "$n1" "$n2" "$n3"; do
+    [ "$n" = "$leader" ] || { replica="$n"; break; }
+  done
+  if ! rp_set_pause "$leader" true || ! rp_wait_cached_pause true 60 "$n1" "$n2" "$n3"; then
+    ko "$t" "the pause never reached every member's cached dynamic config"
+    fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+
+  docker restart -t 30 "$replica" >/dev/null
+  # The restarted member's own Patroni must report the cluster as paused.
+  local deadline=$(($(date +%s) + 120)) reports_pause=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if docker exec "$replica" curl -s http://localhost:8008/patroni 2>/dev/null \
+        | grep -qE '"pause":[[:space:]]*true'; then
+      reports_pause=1; break
+    fi
+    sleep 2
+  done
+  if [ "$reports_pause" -ne 1 ]; then
+    ko "$t" "$replica restarted inside the paused window and its Patroni does not report pause=true"
+    fail_dump "$t" "$replica"; teardown_scope "$scope"; return
+  fi
+  local cached; cached=$(rp_member_cached_pause "$replica")
+  if [ "$cached" != true ]; then
+    ko "$t" "$replica's cached dynamic config lost the pause across a restart inside the window (got '$cached')"
+    fail_dump "$t" "$replica"; teardown_scope "$scope"; return
+  fi
+  if logs_match "$replica" 'dropping the pause'; then
+    ko "$t" "$replica dropped the pause of a cluster DCS still holds"
+    fail_dump "$t" "$replica"; teardown_scope "$scope"; return
+  fi
+  if ! docker exec "$leader" curl -sf http://localhost:8008/config 2>/dev/null \
+      | grep -qE '"pause":[[:space:]]*true'; then
+    ko "$t" "the cluster's DCS config lost the pause when $replica restarted"
+    teardown_scope "$scope"; return
+  fi
+
+  if ! rp_set_pause "$leader" false; then
+    ko "$t" "Patroni never confirmed the resume"; fail_dump "$t" "$leader"; teardown_scope "$scope"; return
+  fi
+  if ! wait_for_replication "$scope" 2 240; then
+    ko "$t" "$replica did not come back streaming after the resume"
+    fail_dump "$t" "$replica" "$leader"; teardown_scope "$scope"; return
+  fi
+
+  ok "$t"
+  note "$replica restarted inside the paused window: pause kept in its cache and in DCS, streaming again after the resume"
+  teardown_scope "$scope"
+}
+
 t_ha_pghost_pgport_unset() {
   local scope=t-pghost-${PG_VERSION}
   reset_bucket
@@ -9975,6 +10281,13 @@ ALL_TESTS=(
   # is untouched.
   t_ha_major_upgrade_full_choreography
   t_ha_major_upgrade_back_to_back
+  # a snapshot taken around a failover pause (the product's own post-upgrade
+  # backup) restores into a cluster that elects a primary, and a member that
+  # restarts inside a live paused window still keeps the pause
+  t_ha_restore_of_snapshot_taken_while_paused_elects_a_primary
+  t_ha_restore_of_snapshot_taken_after_resume_elects_a_primary
+  t_ha_restore_of_paused_snapshot_before_etcd_answers_elects_a_primary
+  t_ha_member_restart_inside_pause_keeps_the_pause
   t_ha_restore_gate_logged_on_every_node
   # boot-time reconcile self-heals a live archive_command Patroni's own
   # dynamic-config sync silently failed to apply (DCS-vs-live divergence)

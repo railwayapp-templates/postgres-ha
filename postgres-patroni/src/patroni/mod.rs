@@ -23,6 +23,7 @@ pub mod rest;
 pub mod rest_preflight;
 mod self_heal;
 mod slot_recovery;
+pub mod snapshot_pause;
 mod yaml;
 
 pub use backup_watcher::{

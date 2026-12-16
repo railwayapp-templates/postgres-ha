@@ -25,6 +25,7 @@ use postgres_patroni::patroni::preload;
 use postgres_patroni::patroni::rest_preflight::{
     divergence_message, rest_credential_diverges, DIVERGENCE_PREFIX,
 };
+use postgres_patroni::patroni::snapshot_pause;
 use postgres_patroni::patroni::{
     apply_credential_pin, clear_clone_wipe_attempts, clone_wipe_ledger_path, credential_drift,
     credentials_from_env_requested, generate_patroni_config, reconcile_pgbackrest_archive_config,
@@ -2051,6 +2052,12 @@ async fn async_main() -> Result<()> {
 
     // The cluster's DCS config, read once for the two local parameters below.
     let dcs = preload::read_dcs_config(&config).await;
+
+    // A failover pause cached in the data directory belongs to the cluster the
+    // volume was copied from when etcd has no config for this one (a restored
+    // backup): dropped here, or every member starts paused and none starts
+    // Postgres (see patroni::snapshot_pause).
+    let dcs = snapshot_pause::resolve(&config, dcs).await;
 
     // This member's own preload list (DCS list + image libraries), rendered
     // locally so DCS never names a library an older member's image lacks.

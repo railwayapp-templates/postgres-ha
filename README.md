@@ -438,6 +438,35 @@ docs are ambiguous about:
   inherits its variables); after the mitigated window a real switchover to a
   reseeded replica completes and bumps the timeline.
 
+### A backup taken around the pause
+
+Patroni keeps a copy of the cluster's dynamic config in
+`$PGDATA/patroni.dynamic.json` and runs on that copy whenever DCS has no
+`/config` key. `pause` is one of its keys, so a volume snapshot taken inside
+the paused window carries the pause, and so does one taken in the first
+seconds after the resume: Patroni rewrites the copy without an fsync, and a
+block-level snapshot keeps the old file until the filesystem commits the
+rename (about 5 s on ext4). The post-upgrade backup is taken right after the
+resume.
+
+Restoring a cluster backup copies one snapshot onto every member and gives
+etcd new empty volumes. Every member would then read `pause: true` from its
+own data directory against a DCS that holds nothing: no member initializes
+the cluster, takes the leader lock or starts Postgres (`Lock owner: None`,
+`PAUSE: postgres is not running`), only a lock holder writes `/config`, and
+`PATCH /config` answers 503 while `/config` does not exist. So the runner
+decides before Patroni starts: when the copy is paused and etcd has no
+`/config` for the scope, it removes `pause` from the copy, keeps every other
+setting, and logs `dropping the pause so a primary can be elected`. When etcd
+holds `/config`, the copy is left alone, so a member that restarts inside a
+real paused window stays paused. With etcd not answering yet, a member whose
+copy is paused waits for the answer before starting Patroni, which would wait
+for etcd itself. Pinned by
+`t_ha_restore_of_snapshot_taken_while_paused_elects_a_primary`,
+`t_ha_restore_of_snapshot_taken_after_resume_elects_a_primary`,
+`t_ha_restore_of_paused_snapshot_before_etcd_answers_elects_a_primary` and
+`t_ha_member_restart_inside_pause_keeps_the_pause`.
+
 ## Quick Start
 
 ### Deploy to Railway
