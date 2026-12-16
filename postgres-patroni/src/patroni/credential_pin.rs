@@ -234,7 +234,7 @@ pub fn write_credential_pin(data_dir: &str, creds: &PinnedCredentials) -> Result
 
 /// Write `body` to `path` atomically (temp file + rename), mode 0600, and
 /// fsync the directory so the rename is durable.
-fn write_private(path: &str, body: &[u8]) -> Result<()> {
+pub(super) fn write_private(path: &str, body: &[u8]) -> Result<()> {
     let tmp = format!("{path}.tmp");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
