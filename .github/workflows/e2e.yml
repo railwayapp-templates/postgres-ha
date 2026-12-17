@@ -13,14 +13,24 @@ permissions:
   contents: read
 
 jobs:
+  # The main suite, dealt out over parallel jobs: the harness runs shard K of
+  # N when E2E_SHARD=K/N (every Nth test of its list, starting at the Kth).
+  # As one job the suite outgrew its 180 minute limit. A new test lands in a
+  # shard by itself; when the shards get long, add one: raise `shard_total`
+  # and extend `shard` to match. test/unit-e2e-shards.sh (the `unit`
+  # workflow) fails when `shard` is not exactly 1 .. shard_total, or when the
+  # shards do not run every test exactly once.
   e2e:
+    name: e2e (${{ matrix.pg_version }}, shard ${{ matrix.shard }}/${{ matrix.shard_total }})
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 120
 
     strategy:
       fail-fast: false
       matrix:
         pg_version: [17]
+        shard: [1, 2, 3, 4]
+        shard_total: [4]
 
     steps:
       - name: Checkout sources
@@ -70,6 +80,7 @@ jobs:
           # The major-upgrade choreography tests run in their own job below
           # so this job's timing is untouched; local runs still include them.
           E2E_EXCLUDE: t_ha_major_upgrade_full_choreography t_ha_major_upgrade_back_to_back
+          E2E_SHARD: ${{ matrix.shard }}/${{ matrix.shard_total }}
           # docker/build-push-action already loaded this exact tag above via
           # its own gha cache — the harness's always-rebuild policy exists
           # for local iteration (where a stale image is the real risk), not
@@ -97,7 +108,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: e2e-ha-logs-pg${{ matrix.pg_version }}
+          name: e2e-ha-logs-pg${{ matrix.pg_version }}-shard-${{ matrix.shard }}
           path: failure-artifacts
           retention-days: 14
 
