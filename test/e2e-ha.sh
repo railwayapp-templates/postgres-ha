@@ -210,16 +210,23 @@ ensure_etcd_image() {
   docker build -q --build-arg "ETCD_VERSION=$v" -f "$REPO_ROOT/etcd/Dockerfile" -t "$ETCD_IMAGE" "$REPO_ROOT" >/dev/null
 }
 
-# Build the haproxy image on demand (only the edge tests need it, so it is
-# not part of the harness preamble). Same policy as ensure_etcd_image.
+# Build the haproxy image once per harness invocation, and only when a test
+# that needs it is selected: the preamble builds it with the other images, so
+# a registry that stops answering mid-suite cannot fail the edge tests. The
+# tests still call this; after a build that worked it is a no-op, after one
+# that failed it tries again. Same policy as ensure_etcd_image.
 HAPROXY_IMAGE="postgres-ha-haproxy-test:latest"
+HAPROXY_IMAGE_BUILT=0
 ensure_haproxy_image() {
+  [ "$HAPROXY_IMAGE_BUILT" = "1" ] && return
   if [ "${E2E_SKIP_BUILD:-0}" = "1" ] && docker image inspect "$HAPROXY_IMAGE" >/dev/null 2>&1; then
     log "image $HAPROXY_IMAGE reused (E2E_SKIP_BUILD=1)"
+    HAPROXY_IMAGE_BUILT=1
     return
   fi
   log "building $HAPROXY_IMAGE from $REPO_ROOT/haproxy/Dockerfile"
-  docker build -q -f "$REPO_ROOT/haproxy/Dockerfile" -t "$HAPROXY_IMAGE" "$REPO_ROOT" >/dev/null
+  docker build -q -f "$REPO_ROOT/haproxy/Dockerfile" -t "$HAPROXY_IMAGE" "$REPO_ROOT" >/dev/null \
+    && HAPROXY_IMAGE_BUILT=1
 }
 
 # Build this repo's HA image for an arbitrary major. The choreography test
@@ -10465,6 +10472,9 @@ trap 'cleanup_test_resources' EXIT
 
 ensure_image
 ensure_etcd_image
+for t in "${TESTS[@]}"; do
+  case "$t" in t_haproxy_*) ensure_haproxy_image; break ;; esac
+done
 ensure_network
 ensure_minio
 

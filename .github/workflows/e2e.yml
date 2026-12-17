@@ -73,6 +73,22 @@ jobs:
           cache-from: type=gha,scope=etcd
           cache-to: type=gha,scope=etcd,mode=max
 
+      # The edge image of the t_haproxy_* tests. Without this step the
+      # harness builds it when the first of those tests starts, hours into
+      # the job, with no cache: a registry error at that moment failed all
+      # three. Built here, a registry error stops the job in its first
+      # minutes, and the harness reuses the tag (E2E_SKIP_BUILD).
+      - name: Build haproxy image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: ./haproxy/Dockerfile
+          platforms: linux/amd64
+          tags: postgres-ha-haproxy-test:latest
+          load: true
+          cache-from: type=gha,scope=haproxy
+          cache-to: type=gha,scope=haproxy,mode=max
+
       - name: Run e2e harness
         shell: bash
         env:
