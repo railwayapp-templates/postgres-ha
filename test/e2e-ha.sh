@@ -210,16 +210,23 @@ ensure_etcd_image() {
   docker build -q --build-arg "ETCD_VERSION=$v" -f "$REPO_ROOT/etcd/Dockerfile" -t "$ETCD_IMAGE" "$REPO_ROOT" >/dev/null
 }
 
-# Build the haproxy image on demand (only the edge tests need it, so it is
-# not part of the harness preamble). Same policy as ensure_etcd_image.
+# Build the haproxy image once per harness invocation, and only when a test
+# that needs it is selected: the preamble builds it with the other images, so
+# a registry that stops answering mid-suite cannot fail the edge tests. The
+# tests still call this; after a build that worked it is a no-op, after one
+# that failed it tries again. Same policy as ensure_etcd_image.
 HAPROXY_IMAGE="postgres-ha-haproxy-test:latest"
+HAPROXY_IMAGE_BUILT=0
 ensure_haproxy_image() {
+  [ "$HAPROXY_IMAGE_BUILT" = "1" ] && return
   if [ "${E2E_SKIP_BUILD:-0}" = "1" ] && docker image inspect "$HAPROXY_IMAGE" >/dev/null 2>&1; then
     log "image $HAPROXY_IMAGE reused (E2E_SKIP_BUILD=1)"
+    HAPROXY_IMAGE_BUILT=1
     return
   fi
   log "building $HAPROXY_IMAGE from $REPO_ROOT/haproxy/Dockerfile"
-  docker build -q -f "$REPO_ROOT/haproxy/Dockerfile" -t "$HAPROXY_IMAGE" "$REPO_ROOT" >/dev/null
+  docker build -q -f "$REPO_ROOT/haproxy/Dockerfile" -t "$HAPROXY_IMAGE" "$REPO_ROOT" >/dev/null \
+    && HAPROXY_IMAGE_BUILT=1
 }
 
 # Build this repo's HA image for an arbitrary major. The choreography test
@@ -10374,11 +10381,14 @@ ALL_TESTS=(
 
 usage() {
   cat <<EOF
-Usage: PG_VERSION=17 ./test/e2e-ha.sh [test_name ...]
+Usage: PG_VERSION=17 ./test/e2e-ha.sh [--list] [test_name ...]
 
-Without args: run all $((${#ALL_TESTS[@]})) tests in order (minus E2E_EXCLUDE,
-              a space-separated list of test names to drop).
-With args:    run only the named tests (E2E_EXCLUDE is ignored).
+Without args: run all $((${#ALL_TESTS[@]})) tests in order, minus E2E_EXCLUDE (a
+              space-separated list of test names to drop); with E2E_SHARD=K/N,
+              only shard K of N of what is left.
+With args:    run only the named tests (E2E_EXCLUDE and E2E_SHARD are ignored).
+--list:       print the tests this invocation would run, one per line, and
+              exit without touching docker.
 
 Tests:
 $(printf '  %s\n' "${ALL_TESTS[@]}")
@@ -10393,12 +10403,11 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
   exit 0
 fi
 
-trap 'cleanup_test_resources' EXIT
-
-ensure_image
-ensure_etcd_image
-ensure_network
-ensure_minio
+LIST_ONLY=0
+if [ "${1:-}" = "--list" ]; then
+  LIST_ONLY=1
+  shift
+fi
 
 if [ "$#" -gt 0 ]; then
   TESTS=("$@")
@@ -10414,12 +10423,60 @@ else
       [ "$t" = "$x" ] && excluded=1
     done
     if [ "$excluded" = "1" ]; then
-      log "excluding $t (E2E_EXCLUDE)"
+      [ "$LIST_ONLY" = "1" ] || log "excluding $t (E2E_EXCLUDE)"
     else
       TESTS+=("$t")
     fi
   done
+
+  # E2E_SHARD=K/N: of what E2E_EXCLUDE left, keep every Nth test starting at
+  # the Kth (K counts from 1). Shards 1/N .. N/N together run each test
+  # exactly once, in ALL_TESTS order, and a test added to ALL_TESTS lands in
+  # a shard with no other change. The tests are dealt out one by one rather
+  # than cut into N runs of neighbours, so a batch of tests added side by
+  # side is spread over the shards instead of lengthening one of them. CI
+  # runs the suite as parallel jobs this way (see .github/workflows/e2e.yml,
+  # and test/unit-e2e-shards.sh for the check that its shards are complete);
+  # like E2E_EXCLUDE it is ignored when tests are named on the command line.
+  if [ -n "${E2E_SHARD:-}" ]; then
+    if ! [[ "$E2E_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] \
+       || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+      echo "E2E_SHARD must be K/N with 1 <= K <= N, got '$E2E_SHARD'" >&2
+      exit 2
+    fi
+    shard_k="${BASH_REMATCH[1]}"
+    shard_n="${BASH_REMATCH[2]}"
+    unsharded="${#TESTS[@]}"
+    SHARD_TESTS=()
+    for ((i = 0; i < unsharded; i++)); do
+      if [ $((i % shard_n)) -eq $((shard_k - 1)) ]; then
+        SHARD_TESTS+=("${TESTS[$i]}")
+      fi
+    done
+    # A shard with nothing to run would pass without testing anything.
+    if [ "${#SHARD_TESTS[@]}" -eq 0 ]; then
+      echo "E2E_SHARD=$E2E_SHARD selects none of the $unsharded tests" >&2
+      exit 2
+    fi
+    TESTS=("${SHARD_TESTS[@]}")
+    [ "$LIST_ONLY" = "1" ] || log "shard $E2E_SHARD: ${#TESTS[@]} of $unsharded tests"
+  fi
 fi
+
+if [ "$LIST_ONLY" = "1" ]; then
+  printf '%s\n' "${TESTS[@]}"
+  exit 0
+fi
+
+trap 'cleanup_test_resources' EXIT
+
+ensure_image
+ensure_etcd_image
+for t in "${TESTS[@]}"; do
+  case "$t" in t_haproxy_*) ensure_haproxy_image; break ;; esac
+done
+ensure_network
+ensure_minio
 
 for t in "${TESTS[@]}"; do
   log "running $t (PG ${PG_VERSION})"

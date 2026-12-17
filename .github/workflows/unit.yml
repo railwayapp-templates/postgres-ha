@@ -32,3 +32,6 @@ jobs:
 
       - name: etcd version resolver unit tests
         run: ./test/unit-etcd-version.sh
+
+      - name: e2e shard coverage unit tests
+        run: ./test/unit-e2e-shards.sh
